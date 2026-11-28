@@ -31,7 +31,7 @@ export function SidebarShell({ children }: { children: React.ReactNode }) {
           <div className="mb-6 border-b border-slate-800 pb-4 px-2">
             <h1 className="text-xl font-bold tracking-tight">TradeFlow ERP</h1>
             <p className="text-xs text-slate-300 mt-1 truncate">
-              {settings.company_name || "TradeFlow Trading"}
+              {settings.company_name || "Loading..."}
             </p>
             <p className="text-xs text-emerald-400 mt-1">
               ● Local Offline Mode ({settings.currency})
@@ -210,7 +210,7 @@ export default function Dashboard() {
       <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h2 className="text-2xl font-bold text-slate-900">
-            {settings.company_name || "Trading ERP Overview"}
+            {settings.company_name || "Loading..."}
           </h2>
           <p className="text-sm text-slate-500">
             Complete snapshot of stock, sales, payables, receivables, and profit ({settings.currency})

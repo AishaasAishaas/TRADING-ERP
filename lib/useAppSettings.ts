@@ -13,7 +13,7 @@ export interface BusinessSettings {
 }
 
 const DEFAULT_BUSINESS_SETTINGS: BusinessSettings = {
-  company_name: "TradeFlow Trading",
+  company_name: "",
   phone: "",
   email: "",
   address: "",
@@ -26,6 +26,7 @@ export function useAppSettings() {
   const [settings, setSettings] = useState<BusinessSettings>(
     DEFAULT_BUSINESS_SETTINGS
   );
+  const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let active = true;
@@ -34,8 +35,7 @@ export function useAppSettings() {
       .then((data) => {
         if (active && data?.settings) {
           setSettings({
-            company_name:
-              data.settings.company_name || DEFAULT_BUSINESS_SETTINGS.company_name,
+            company_name: data.settings.company_name || "",
             phone: data.settings.phone || "",
             email: data.settings.email || "",
             address: data.settings.address || "",
@@ -45,7 +45,10 @@ export function useAppSettings() {
           });
         }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setLoading(false);
+      });
     return () => {
       active = false;
     };
@@ -60,5 +63,5 @@ export function useAppSettings() {
     })}`;
   }
 
-  return { settings, formatMoney };
+  return { settings, loading, formatMoney };
 }

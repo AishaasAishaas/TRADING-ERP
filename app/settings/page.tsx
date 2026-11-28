@@ -74,7 +74,6 @@ export default function SettingsPage() {
     lastModified: null,
   });
 
-  const [resetConfirmText, setResetConfirmText] = useState("");
   const [loading, setLoading] = useState(true);
   const [isPending, startTransition] = useTransition();
   const [message, setMessage] = useState<string | null>(null);
@@ -151,40 +150,6 @@ export default function SettingsPage() {
 
   function handleDownloadBackup() {
     window.location.href = "/api/settings?download=1";
-  }
-
-  async function handleResetDatabase(e: React.FormEvent) {
-    e.preventDefault();
-    if (resetConfirmText !== "RESET") {
-      setMessage('Type "RESET" in the box to confirm clearing all data.');
-      return;
-    }
-
-    setMessage(null);
-    setJustSaved(false);
-    startTransition(async () => {
-      try {
-        const res = await fetch("/api/settings?confirm=RESET_ALL_DATA", {
-          method: "DELETE",
-        });
-        const data = await parseJsonSafe(res);
-        if (!res.ok) {
-          setMessage(data.error || "Failed to reset database.");
-          return;
-        }
-
-        setResetConfirmText("");
-        await fetchSettings(true);
-        setMessage(
-          "All operational records have been cleared. Company settings were kept."
-        );
-      } catch (err) {
-        console.error("Error resetting database:", err);
-        setMessage(
-          err instanceof Error ? err.message : "Error while resetting database."
-        );
-      }
-    });
   }
 
   return (
@@ -442,35 +407,6 @@ export default function SettingsPage() {
             </div>
           </div>
         </div>
-      </div>
-
-      {/* Danger Zone: Clear Test / Operational Data */}
-      <div className="rounded-xl border border-rose-200 bg-white p-6 shadow-xs space-y-3">
-        <h3 className="text-base font-semibold text-rose-700">
-          Danger Zone — Clear Operational Records
-        </h3>
-        <p className="text-xs text-slate-500">
-          Download a backup first if you want to keep your data. Clearing records removes products, stock, suppliers, customers, purchases, sales, vouchers, and expenses while keeping your business profile settings.
-        </p>
-
-        <form
-          onSubmit={handleResetDatabase}
-          className="flex flex-col sm:flex-row sm:items-center gap-3 pt-1"
-        >
-          <input
-            value={resetConfirmText}
-            onChange={(e) => setResetConfirmText(e.target.value)}
-            placeholder='Type "RESET" to confirm'
-            className="rounded-lg border border-rose-300 px-3 py-2 text-sm focus:border-rose-500 focus:outline-none sm:w-56"
-          />
-          <button
-            type="submit"
-            disabled={isPending || resetConfirmText !== "RESET"}
-            className="rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-40 transition cursor-pointer"
-          >
-            {isPending ? "Clearing..." : "Clear All Records"}
-          </button>
-        </form>
       </div>
     </div>
   );

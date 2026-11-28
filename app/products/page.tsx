@@ -3,12 +3,32 @@
 import React, { useEffect, useMemo, useState, useTransition } from "react";
 import * as XLSX from "xlsx";
 
+interface ProductVariant {
+  id?: string;
+  label: string;
+  attributes: Record<string, string>;
+  sku: string;
+  barcode: string | null;
+  stock_qty: number;
+  reorder_level: number;
+}
+
+interface VariationGroup {
+  id: string;
+  name: string;
+  values: string[];
+  draftValue: string;
+}
+
 interface Product {
   id: number;
   sku: string;
+  barcode?: string | null;
   name: string;
   category: string;
   unit: string;
+  is_variable?: boolean;
+  variants?: ProductVariant[];
   cost_price: number;
   selling_price: number;
   stock_qty: number;
@@ -23,9 +43,13 @@ interface CategoryItem {
 
 interface ParsedExcelProduct {
   sku: string;
+  barcode: string | null;
   name: string;
   category: string;
   unit: string;
+  is_variable: boolean;
+  variation_groups: { name: string; values: string[] }[];
+  variants: ProductVariant[];
   cost_price: number;
   selling_price: number;
   stock_qty: number;
@@ -38,7 +62,9 @@ async function parseJsonSafe(res: Response) {
   try {
     return JSON.parse(raw);
   } catch {
-    throw new Error(`Invalid response from server (${res.status}). Check terminal logs.`);
+    throw new Error(
+      `Invalid response from server (${res.status}). Check terminal logs.`
+    );
   }
 }
 
@@ -94,6 +120,109 @@ function getCellValue(row: Record<string, unknown>, keys: string[]): string {
   return "";
 }
 
+function buildCombinationsFromGroups(
+  groups: { name: string; values: string[] }[],
+  baseSku: string,
+  defaultReorder: number,
+  existingVariants: ProductVariant[] = []
+): ProductVariant[] {
+  const validGroups = groups
+    .map((g) => ({
+      name: g.name.trim(),
+      values: g.values.map((v) => v.trim()).filter(Boolean),
+    }))
+    .filter((g) => g.name && g.values.length > 0);
+
+  if (validGroups.length === 0) return [];
+
+  let combos: { label: string; attributes: Record<string, string> }[] = [
+    { label: "", attributes: {} },
+  ];
+
+  for (const grp of validGroups) {
+    const next: { label: string; attributes: Record<string, string> }[] = [];
+    for (const c of combos) {
+      for (const val of grp.values) {
+        next.push({
+          label: c.label ? `${c.label} / ${val}` : val,
+          attributes: { ...c.attributes, [grp.name]: val },
+        });
+      }
+    }
+    combos = next;
+  }
+
+  const cleanBaseSku = (baseSku || "VAR").trim().toUpperCase();
+
+  return combos.map((combo, idx) => {
+    const matched = existingVariants.find(
+      (ev) => ev.label.toLowerCase() === combo.label.toLowerCase()
+    );
+    return {
+      id: matched?.id || `${cleanBaseSku}-${idx + 1}-${combo.label}`,
+      label: combo.label,
+      attributes: combo.attributes,
+      sku: matched?.sku || `${cleanBaseSku}-V${idx + 1}`,
+      barcode: matched?.barcode ?? null,
+      stock_qty: matched?.stock_qty ?? 0,
+      reorder_level: matched?.reorder_level ?? defaultReorder,
+    };
+  });
+}
+
+function parseVariationOptionsCell(
+  rawOptions: string
+): { name: string; values: string[] }[] {
+  if (!rawOptions) return [];
+  // Format supported: "Color: Red, Blue | Size: S, M, L" or "Color=Red,Blue;GB=128GB,256GB"
+  const groupChunks = rawOptions
+    .split(/[;|]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const parsed: { name: string; values: string[] }[] = [];
+  for (const chunk of groupChunks) {
+    const sepIndex = chunk.indexOf(":") !== -1 ? chunk.indexOf(":") : chunk.indexOf("=");
+    if (sepIndex !== -1) {
+      const grpName = chunk.slice(0, sepIndex).trim();
+      const vals = chunk
+        .slice(sepIndex + 1)
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean);
+      if (grpName && vals.length > 0) {
+        parsed.push({ name: grpName, values: Array.from(new Set(vals)) });
+      }
+    }
+  }
+  return parsed;
+}
+
+function parseVariantsCell(
+  rawVariants: string,
+  baseSku: string,
+  defaultReorder: number
+): ProductVariant[] {
+  if (!rawVariants) return [];
+  const parts = rawVariants
+    .split(/[;|]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return parts.map((part, idx) => {
+    const cleanBase = baseSku || "VAR";
+    return {
+      id: `${cleanBase}-V${idx + 1}`,
+      label: part,
+      attributes: { Variant: part },
+      sku: `${cleanBase}-V${idx + 1}`,
+      barcode: null,
+      stock_qty: 0,
+      reorder_level: defaultReorder,
+    };
+  });
+}
+
 function parseExcelRows(rows: Record<string, unknown>[]): {
   validItems: ParsedExcelProduct[];
   invalidRowCount: number;
@@ -109,7 +238,20 @@ function parseExcelRows(rows: Record<string, unknown>[]): {
       "item code",
       "product code",
     ]).toUpperCase();
-    const name = getCellValue(row, ["name", "product name", "item name", "title"]);
+    const rawBarcode = getCellValue(row, [
+      "barcode",
+      "barcode number",
+      "ean",
+      "upc",
+      "ean/upc",
+    ]);
+    const barcode = rawBarcode ? rawBarcode : null;
+    const name = getCellValue(row, [
+      "name",
+      "product name",
+      "item name",
+      "title",
+    ]);
 
     if (!sku || !name) {
       const hasAnyValue = Object.values(row).some(
@@ -123,11 +265,6 @@ function parseExcelRows(rows: Record<string, unknown>[]): {
 
     const category = getCellValue(row, ["category", "group"]) || "General";
     const unit = getCellValue(row, ["unit", "uom"]) || "pcs";
-    // Cost and selling prices are managed via Purchases / Sales, not product import template
-    const cost_price = 0;
-    const selling_price = 0;
-    // Stock quantity is always added through Purchases; new catalog items start at 0
-    const stock_qty = 0;
     const reorder_level =
       parseInt(
         getCellValue(row, [
@@ -139,6 +276,42 @@ function parseExcelRows(rows: Record<string, unknown>[]): {
         ]) || "5",
         10
       ) || 5;
+
+    const rawType = getCellValue(row, [
+      "product type",
+      "type",
+      "is_variable",
+      "variable",
+    ]).toLowerCase();
+    const rawVariationOptions = getCellValue(row, [
+      "variation options",
+      "variation_options",
+      "options",
+      "attributes",
+    ]);
+    const rawVariants = getCellValue(row, [
+      "variants",
+      "variations",
+      "variation",
+    ]);
+
+    const parsedGroups = parseVariationOptionsCell(rawVariationOptions);
+    const groupCombos = buildCombinationsFromGroups(
+      parsedGroups,
+      sku,
+      reorder_level
+    );
+    const explicitVariants = parseVariantsCell(rawVariants, sku, reorder_level);
+    const finalVariants =
+      explicitVariants.length > 0 ? explicitVariants : groupCombos;
+
+    const is_variable =
+      rawType === "variable" ||
+      rawType === "true" ||
+      rawType === "yes" ||
+      parsedGroups.length > 0 ||
+      finalVariants.length > 0;
+
     const rawImg = getCellValue(row, [
       "image_url",
       "image url",
@@ -156,12 +329,16 @@ function parseExcelRows(rows: Record<string, unknown>[]): {
 
     validItems.push({
       sku,
+      barcode,
       name,
       category,
       unit,
-      cost_price,
-      selling_price,
-      stock_qty,
+      is_variable,
+      variation_groups: parsedGroups,
+      variants: finalVariants,
+      cost_price: 0,
+      selling_price: 0,
+      stock_qty: 0,
       reorder_level,
       image_url,
     });
@@ -196,6 +373,7 @@ export default function ProductsPage() {
 
   // Form state (no stock quantity input; stock enters via Purchases)
   const [sku, setSku] = useState("");
+  const [barcode, setBarcode] = useState("");
   const [name, setName] = useState("");
   const [category, setCategory] = useState("General");
   const [unit, setUnit] = useState("pcs");
@@ -203,6 +381,13 @@ export default function ProductsPage() {
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+
+  // Variable product state
+  const [isVariable, setIsVariable] = useState<boolean>(false);
+  const [variationGroups, setVariationGroups] = useState<VariationGroup[]>([
+    { id: "grp-1", name: "", values: [], draftValue: "" },
+  ]);
+  const [variants, setVariants] = useState<ProductVariant[]>([]);
 
   async function fetchCategories() {
     try {
@@ -265,9 +450,22 @@ export default function ProductsPage() {
     return products.filter((p) => {
       if (q) {
         const matchesSku = p.sku.toLowerCase().includes(q);
+        const matchesBarcode = (p.barcode || "").toLowerCase().includes(q);
         const matchesName = p.name.toLowerCase().includes(q);
         const matchesCat = (p.category || "").toLowerCase().includes(q);
-        if (!matchesSku && !matchesName && !matchesCat) {
+        const matchesVariant = (p.variants || []).some(
+          (v) =>
+            v.label.toLowerCase().includes(q) ||
+            v.sku.toLowerCase().includes(q) ||
+            (v.barcode || "").toLowerCase().includes(q)
+        );
+        if (
+          !matchesSku &&
+          !matchesBarcode &&
+          !matchesName &&
+          !matchesCat &&
+          !matchesVariant
+        ) {
           return false;
         }
       }
@@ -313,6 +511,7 @@ export default function ProductsPage() {
   function resetForm() {
     setEditingProduct(null);
     setSku("");
+    setBarcode("");
     setName("");
     setCategory("General");
     setUnit("pcs");
@@ -321,6 +520,9 @@ export default function ProductsPage() {
     setImageError(null);
     setIsAddingInlineCategory(false);
     setInlineCategoryName("");
+    setIsVariable(false);
+    setVariationGroups([{ id: "grp-1", name: "", values: [], draftValue: "" }]);
+    setVariants([]);
   }
 
   function openCreateModal() {
@@ -333,6 +535,7 @@ export default function ProductsPage() {
     setMessage(null);
     setEditingProduct(product);
     setSku(product.sku);
+    setBarcode(product.barcode || "");
     setName(product.name);
     setCategory(product.category || "General");
     setUnit(product.unit || "pcs");
@@ -341,12 +544,150 @@ export default function ProductsPage() {
     setImageError(null);
     setIsAddingInlineCategory(false);
     setInlineCategoryName("");
+
+    const existingVars = Array.isArray(product.variants) ? product.variants : [];
+    const prodIsVariable = Boolean(
+      product.is_variable || existingVars.length > 0
+    );
+    setIsVariable(prodIsVariable);
+    setVariants(existingVars);
+
+    const groupMap = new Map<string, Set<string>>();
+    for (const v of existingVars) {
+      if (v.attributes) {
+        for (const [k, val] of Object.entries(v.attributes)) {
+          if (!groupMap.has(k)) groupMap.set(k, new Set());
+          if (val) groupMap.get(k)!.add(val);
+        }
+      }
+    }
+    if (groupMap.size > 0) {
+      setVariationGroups(
+        Array.from(groupMap.entries()).map(([gName, valSet], i) => ({
+          id: `grp-${i + 1}`,
+          name: gName,
+          values: Array.from(valSet),
+          draftValue: "",
+        }))
+      );
+    } else {
+      setVariationGroups([{ id: "grp-1", name: "", values: [], draftValue: "" }]);
+    }
+
     setIsModalOpen(true);
   }
 
   function closeModal() {
     setIsModalOpen(false);
     resetForm();
+  }
+
+  function handleAddVariationGroup() {
+    setVariationGroups((prev) => [
+      ...prev,
+      {
+        id: `grp-${Date.now()}-${prev.length + 1}`,
+        name: "",
+        values: [],
+        draftValue: "",
+      },
+    ]);
+  }
+
+  function handleRemoveVariationGroup(groupId: string) {
+    setVariationGroups((prev) => {
+      const next = prev.filter((g) => g.id !== groupId);
+      const minAlert = parseInt(reorderLevel, 10) || 5;
+      setVariants((currVars) =>
+        buildCombinationsFromGroups(next, sku, minAlert, currVars)
+      );
+      return next;
+    });
+  }
+
+  function handleGroupNameChange(groupId: string, nextName: string) {
+    setVariationGroups((prev) =>
+      prev.map((g) => (g.id === groupId ? { ...g, name: nextName } : g))
+    );
+  }
+
+  function handleGroupDraftChange(groupId: string, draft: string) {
+    setVariationGroups((prev) =>
+      prev.map((g) => (g.id === groupId ? { ...g, draftValue: draft } : g))
+    );
+  }
+
+  function handleAddGroupValue(groupId: string) {
+    setVariationGroups((prev) => {
+      const nextGroups = prev.map((g) => {
+        if (g.id !== groupId) return g;
+        const tokens = g.draftValue
+          .split(",")
+          .map((t) => t.trim())
+          .filter(Boolean);
+        if (tokens.length === 0) return g;
+        const merged = Array.from(new Set([...g.values, ...tokens]));
+        return { ...g, values: merged, draftValue: "" };
+      });
+
+      const minAlert = parseInt(reorderLevel, 10) || 5;
+      setVariants((currVars) =>
+        buildCombinationsFromGroups(nextGroups, sku, minAlert, currVars)
+      );
+      return nextGroups;
+    });
+  }
+
+  function handleRemoveGroupValue(groupId: string, valToRemove: string) {
+    setVariationGroups((prev) => {
+      const nextGroups = prev.map((g) => {
+        if (g.id !== groupId) return g;
+        return { ...g, values: g.values.filter((v) => v !== valToRemove) };
+      });
+
+      const minAlert = parseInt(reorderLevel, 10) || 5;
+      setVariants((currVars) =>
+        buildCombinationsFromGroups(nextGroups, sku, minAlert, currVars)
+      );
+      return nextGroups;
+    });
+  }
+
+  function handleRegenerateVariants() {
+    const minAlert = parseInt(reorderLevel, 10) || 5;
+    const generated = buildCombinationsFromGroups(
+      variationGroups,
+      sku,
+      minAlert,
+      variants
+    );
+    setVariants(generated);
+  }
+
+  function handleVariantFieldChange(
+    index: number,
+    field: "label" | "sku" | "barcode" | "reorder_level",
+    value: string
+  ) {
+    setVariants((prev) =>
+      prev.map((v, i) => {
+        if (i !== index) return v;
+        if (field === "reorder_level") {
+          return { ...v, reorder_level: parseInt(value, 10) || 0 };
+        }
+        if (field === "barcode") {
+          return { ...v, barcode: value.trim() ? value.trim() : null };
+        }
+        if (field === "sku") {
+          return { ...v, sku: value.toUpperCase() };
+        }
+        return { ...v, label: value };
+      })
+    );
+  }
+
+  function handleRemoveVariantRow(index: number) {
+    setVariants((prev) => prev.filter((_, i) => i !== index));
   }
 
   async function createCategoryByName(rawName: string): Promise<string | null> {
@@ -444,18 +785,26 @@ export default function ProductsPage() {
     const sampleRows = [
       {
         SKU: "SKU-201",
+        Barcode: "6291234567890",
         "Product Name": "Heavy Duty Carton Box 18x12",
         Category: "Packaging",
         Unit: "pcs",
+        "Product Type": "standard",
+        "Variation Options": "",
+        Variants: "",
         "Min Alert": 10,
         "Image URL": "",
       },
       {
         SKU: "SKU-202",
-        "Product Name": "Clear Packing Tape 48mm",
-        Category: "Packaging",
-        Unit: "roll",
-        "Min Alert": 20,
+        Barcode: "",
+        "Product Name": "Smart Storage Drive",
+        Category: "Electronics",
+        Unit: "pcs",
+        "Product Type": "variable",
+        "Variation Options": "Color: Black, Silver | GB: 128GB, 256GB",
+        Variants: "",
+        "Min Alert": 5,
         "Image URL": "",
       },
     ];
@@ -593,6 +942,32 @@ export default function ProductsPage() {
         const chosenCategory = category.trim() || "General";
         await createCategoryByName(chosenCategory).catch(() => null);
 
+        const cleanVariationGroups = isVariable
+          ? variationGroups
+              .map((g) => ({
+                name: g.name.trim(),
+                values: g.values.map((v) => v.trim()).filter(Boolean),
+              }))
+              .filter((g) => g.name.length > 0 && g.values.length > 0)
+          : [];
+
+        const cleanVariants = isVariable
+          ? variants
+              .map((v, idx) => ({
+                ...v,
+                label: v.label.trim(),
+                sku:
+                  (v.sku || "").trim().toUpperCase() ||
+                  `${sku.trim().toUpperCase()}-V${idx + 1}`,
+                barcode: v.barcode?.trim() ? v.barcode.trim() : null,
+                stock_qty: editingProduct ? v.stock_qty : 0,
+                reorder_level: Number.isFinite(Number(v.reorder_level))
+                  ? Number(v.reorder_level)
+                  : parseInt(reorderLevel, 10) || 5,
+              }))
+              .filter((v) => v.label.length > 0)
+          : [];
+
         const isEditing = Boolean(editingProduct);
         const res = await fetch("/api/products", {
           method: isEditing ? "PUT" : "POST",
@@ -600,9 +975,13 @@ export default function ProductsPage() {
           body: JSON.stringify({
             ...(isEditing ? { id: editingProduct!.id } : {}),
             sku: sku.trim().toUpperCase(),
+            barcode: barcode.trim() || null,
             name: name.trim(),
             category: chosenCategory,
             unit,
+            is_variable: isVariable,
+            variation_groups: cleanVariationGroups,
+            variants: cleanVariants,
             cost_price: isEditing ? editingProduct!.cost_price : 0,
             selling_price: isEditing ? editingProduct!.selling_price : 0,
             stock_qty: isEditing ? editingProduct!.stock_qty : 0,
@@ -748,7 +1127,7 @@ export default function ProductsPage() {
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search SKU, product name, category..."
+                  placeholder="Search SKU, barcode, product, variant..."
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
                 />
               </div>
@@ -841,6 +1220,7 @@ export default function ProductsPage() {
                 <tbody className="divide-y divide-slate-100">
                   {filteredProducts.map((p) => {
                     const isLow = p.stock_qty <= p.reorder_level;
+                    const pVariants = p.variants || [];
                     return (
                       <tr key={p.id} className="hover:bg-slate-50">
                         <td className="py-2.5">
@@ -860,7 +1240,24 @@ export default function ProductsPage() {
                           {p.sku}
                         </td>
                         <td className="py-3 font-medium text-slate-900">
-                          {p.name}
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span>{p.name}</span>
+                            {(p.is_variable || pVariants.length > 0) && (
+                              <span className="inline-flex rounded-full bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                                Variable ({pVariants.length})
+                              </span>
+                            )}
+                          </div>
+                          {p.barcode && (
+                            <div className="text-[11px] font-normal text-slate-400">
+                              Barcode: {p.barcode}
+                            </div>
+                          )}
+                          {pVariants.length > 0 && (
+                            <div className="text-[11px] font-normal text-slate-500 mt-0.5">
+                              {pVariants.map((v) => v.label).join(", ")}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 text-slate-500">{p.category}</td>
                         <td className="py-3 text-slate-600">{p.unit}</td>
@@ -992,7 +1389,7 @@ export default function ProductsPage() {
       {/* Create / Edit Product Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
-          <div className="w-full max-w-xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-8">
+          <div className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-8 max-h-[90vh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-5">
               <h3 className="text-lg font-semibold text-slate-900">
                 {editingProduct
@@ -1070,7 +1467,7 @@ export default function ProductsPage() {
                 )}
               </div>
 
-              <div className="sm:col-span-2">
+              <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
                   Product Name *
                 </label>
@@ -1079,6 +1476,20 @@ export default function ProductsPage() {
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder="e.g. Thermal Labels Roll"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Barcode{" "}
+                  <span className="text-slate-400 font-normal">(Optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={barcode}
+                  onChange={(e) => setBarcode(e.target.value)}
+                  placeholder="e.g. 6291234567890"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
                 />
               </div>
@@ -1112,6 +1523,224 @@ export default function ProductsPage() {
                   onChange={(e) => setReorderLevel(e.target.value)}
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
                 />
+              </div>
+
+              {/* Variable Product Option */}
+              <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <p className="text-xs font-semibold text-slate-800">
+                      Product Type
+                    </p>
+                    <p className="text-[11px] text-slate-500">
+                      Choose Variable Product to add custom options like Color, Size, GB, or anything else.
+                    </p>
+                  </div>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={isVariable}
+                      onChange={(e) => setIsVariable(e.target.checked)}
+                      className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                    />
+                    <span className="text-xs font-semibold text-slate-800">
+                      Variable Product
+                    </span>
+                  </label>
+                </div>
+
+                {isVariable && (
+                  <div className="space-y-4 pt-3 border-t border-slate-200">
+                    {/* Custom Variation Attributes */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-700">
+                          Variation Options (e.g. Color, Size, GB)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleAddVariationGroup}
+                          className="rounded-md border border-emerald-600 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 cursor-pointer"
+                        >
+                          + Add Option Group
+                        </button>
+                      </div>
+
+                      {variationGroups.map((grp) => (
+                        <div
+                          key={grp.id}
+                          className="rounded-lg border border-slate-200 bg-white p-3 space-y-2.5"
+                        >
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={grp.name}
+                              onChange={(e) =>
+                                handleGroupNameChange(grp.id, e.target.value)
+                              }
+                              placeholder="Option name (e.g. Color, Size, GB)"
+                              className="w-40 sm:w-48 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs font-medium text-slate-800 placeholder:font-normal placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                            />
+                            <input
+                              type="text"
+                              value={grp.draftValue}
+                              onChange={(e) =>
+                                handleGroupDraftChange(grp.id, e.target.value)
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleAddGroupValue(grp.id);
+                                }
+                              }}
+                              placeholder="Values (e.g. Red, Blue or 128GB, 256GB)"
+                              className="flex-1 rounded-md border border-slate-300 px-2.5 py-1.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleAddGroupValue(grp.id)}
+                              className="rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 cursor-pointer"
+                            >
+                              Add
+                            </button>
+                            {variationGroups.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveVariationGroup(grp.id)}
+                                className="text-xs font-medium text-rose-600 hover:underline px-1 cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+
+                          {grp.values.length > 0 && (
+                            <div className="flex flex-wrap gap-1.5">
+                              {grp.values.map((val) => (
+                                <span
+                                  key={val}
+                                  className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800"
+                                >
+                                  {val}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleRemoveGroupValue(grp.id, val)
+                                    }
+                                    className="text-emerald-700 hover:text-rose-600 font-bold cursor-pointer"
+                                  >
+                                    ×
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {/* Generated Variations List */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-slate-700">
+                          Variations ({variants.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleRegenerateVariants}
+                          className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                        >
+                          Generate Combinations
+                        </button>
+                      </div>
+
+                      {variants.length === 0 ? (
+                        <p className="rounded-lg border border-dashed border-slate-300 bg-white p-3 text-xs text-slate-400 text-center">
+                          Add option values above (such as Red, Blue or 128GB, 256GB) to build variations.
+                        </p>
+                      ) : (
+                        <div className="max-h-52 overflow-y-auto rounded-lg border border-slate-200 bg-white divide-y divide-slate-100">
+                          {variants.map((v, idx) => (
+                            <div
+                              key={v.id || `${v.label}-${idx}`}
+                              className="grid grid-cols-1 sm:grid-cols-12 gap-2 p-2.5 items-center text-xs"
+                            >
+                              <div className="sm:col-span-4">
+                                <input
+                                  type="text"
+                                  value={v.label}
+                                  onChange={(e) =>
+                                    handleVariantFieldChange(
+                                      idx,
+                                      "label",
+                                      e.target.value
+                                    )
+                                  }
+                                  placeholder="Variation name"
+                                  className="w-full rounded border border-slate-300 px-2 py-1 text-xs font-medium text-slate-800 focus:border-emerald-500 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <input
+                                  type="text"
+                                  value={v.sku}
+                                  onChange={(e) =>
+                                    handleVariantFieldChange(
+                                      idx,
+                                      "sku",
+                                      e.target.value
+                                    )
+                                  }
+                                  placeholder="Variant SKU"
+                                  className="w-full rounded border border-slate-300 px-2 py-1 text-xs focus:border-emerald-500 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <input
+                                  type="text"
+                                  value={v.barcode || ""}
+                                  onChange={(e) =>
+                                    handleVariantFieldChange(
+                                      idx,
+                                      "barcode",
+                                      e.target.value
+                                    )
+                                  }
+                                  placeholder="Barcode (opt)"
+                                  className="w-full rounded border border-slate-300 px-2 py-1 text-xs focus:border-emerald-500 focus:outline-none"
+                                />
+                              </div>
+                              <div className="sm:col-span-2 flex items-center justify-end gap-1.5">
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={v.reorder_level}
+                                  onChange={(e) =>
+                                    handleVariantFieldChange(
+                                      idx,
+                                      "reorder_level",
+                                      e.target.value
+                                    )
+                                  }
+                                  title="Min Alert"
+                                  className="w-14 rounded border border-slate-300 px-1.5 py-1 text-xs focus:border-emerald-500 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveVariantRow(idx)}
+                                  className="text-rose-600 hover:underline font-medium cursor-pointer"
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="sm:col-span-2 rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-600">
