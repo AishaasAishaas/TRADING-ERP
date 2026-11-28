@@ -1,0 +1,218 @@
+import { NextRequest, NextResponse } from "next/server";
+import { getDb, queryAll, runSql, saveDb } from "../../../lib/db";
+
+interface PurchaseRow {
+  id: number;
+  invoice_no: string;
+  supplier_id: number;
+  supplier_name: string;
+  purchase_date: string;
+  total_amount: number;
+  paid_amount: number;
+  status: string;
+  notes: string | null;
+  item_count: number;
+}
+
+interface PurchaseItemInput {
+  product_id: number;
+  qty: number;
+  unit_cost: number;
+}
+
+export async function GET() {
+  try {
+    const db = await getDb();
+
+    const purchases = queryAll<PurchaseRow>(
+      db,
+      `SELECT
+         p.id,
+         p.invoice_no,
+         p.supplier_id,
+         COALESCE(s.name, 'Unknown Supplier') AS supplier_name,
+         p.purchase_date,
+         p.total_amount,
+         p.paid_amount,
+         p.status,
+         p.notes,
+         (SELECT COUNT(*) FROM purchase_items pi WHERE pi.purchase_id = p.id) AS item_count
+       FROM purchases p
+       LEFT JOIN suppliers s ON s.id = p.supplier_id
+       ORDER BY p.id DESC`
+    );
+
+    const suppliers = queryAll<{ id: number; name: string }>(
+      db,
+      "SELECT id, name FROM suppliers ORDER BY name ASC"
+    );
+
+    const products = queryAll<{
+      id: number;
+      sku: string;
+      name: string;
+      unit: string;
+      cost_price: number;
+      stock_qty: number;
+    }>(
+      db,
+      "SELECT id, sku, name, unit, cost_price, stock_qty FROM products ORDER BY name ASC"
+    );
+
+    return NextResponse.json({ purchases, suppliers, products });
+  } catch (error) {
+    console.error("GET /api/purchases error:", error);
+    return NextResponse.json(
+      { error: "Failed to load purchases data." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const invoice_no = String(body.invoice_no || "").trim().toUpperCase();
+    const supplier_id = Number(body.supplier_id);
+    const purchase_date = String(body.purchase_date || "").trim();
+    const paid_amount = Math.max(0, Number(body.paid_amount) || 0);
+    const notes = String(body.notes || "").trim();
+    const rawItems: PurchaseItemInput[] = Array.isArray(body.items) ? body.items : [];
+
+    if (!invoice_no || !supplier_id || !purchase_date) {
+      return NextResponse.json(
+        { error: "Invoice No, Supplier, and Purchase Date are required." },
+        { status: 400 }
+      );
+    }
+
+    const validItems = rawItems
+      .map((item) => ({
+        product_id: Number(item.product_id),
+        qty: parseInt(String(item.qty), 10) || 0,
+        unit_cost: Math.max(0, Number(item.unit_cost) || 0),
+      }))
+      .filter((item) => item.product_id > 0 && item.qty > 0);
+
+    if (validItems.length === 0) {
+      return NextResponse.json(
+        { error: "Add at least one product with quantity greater than 0." },
+        { status: 400 }
+      );
+    }
+
+    const db = await getDb();
+
+    const duplicate = queryAll<{ id: number }>(
+      db,
+      "SELECT id FROM purchases WHERE invoice_no = ?",
+      [invoice_no]
+    );
+    if (duplicate.length > 0) {
+      return NextResponse.json(
+        { error: `Purchase Invoice "${invoice_no}" already exists.` },
+        { status: 409 }
+      );
+    }
+
+    const total_amount = validItems.reduce(
+      (sum, item) => sum + item.qty * item.unit_cost,
+      0
+    );
+
+    if (paid_amount > total_amount) {
+      return NextResponse.json(
+        { error: "Paid amount cannot exceed total invoice amount." },
+        { status: 400 }
+      );
+    }
+
+    let status = "Unpaid";
+    if (paid_amount >= total_amount && total_amount > 0) {
+      status = "Paid";
+    } else if (paid_amount > 0) {
+      status = "Partial";
+    }
+
+    db.run(
+      `INSERT INTO purchases (invoice_no, supplier_id, purchase_date, total_amount, paid_amount, status, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      [invoice_no, supplier_id, purchase_date, total_amount, paid_amount, status, notes || null]
+    );
+
+    const inserted = queryAll<{ id: number }>(
+      db,
+      "SELECT last_insert_rowid() AS id"
+    );
+    const purchaseId = Number(inserted[0]?.id);
+
+    for (const item of validItems) {
+      const lineTotal = item.qty * item.unit_cost;
+
+      db.run(
+        `INSERT INTO purchase_items (purchase_id, product_id, qty, unit_cost, line_total)
+         VALUES (?, ?, ?, ?, ?)`,
+        [purchaseId, item.product_id, item.qty, item.unit_cost, lineTotal]
+      );
+
+      db.run(
+        `UPDATE products
+         SET stock_qty = stock_qty + ?,
+             cost_price = ?
+         WHERE id = ?`,
+        [item.qty, item.unit_cost, item.product_id]
+      );
+    }
+
+    saveDb(db);
+
+    return NextResponse.json({ success: true, id: purchaseId }, { status: 201 });
+  } catch (error) {
+    console.error("POST /api/purchases error:", error);
+    return NextResponse.json(
+      { error: "Failed to record purchase." },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(req: NextRequest) {
+  try {
+    const id = Number(req.nextUrl.searchParams.get("id"));
+    if (!id) {
+      return NextResponse.json(
+        { error: "Invalid purchase ID." },
+        { status: 400 }
+      );
+    }
+
+    const db = await getDb();
+
+    // Reverse stock quantities before deleting purchase
+    const items = queryAll<{ product_id: number; qty: number }>(
+      db,
+      "SELECT product_id, qty FROM purchase_items WHERE purchase_id = ?",
+      [id]
+    );
+
+    for (const item of items) {
+      db.run(
+        `UPDATE products
+         SET stock_qty = CASE WHEN stock_qty - ? < 0 THEN 0 ELSE stock_qty - ? END
+         WHERE id = ?`,
+        [item.qty, item.qty, item.product_id]
+      );
+    }
+
+    db.run("DELETE FROM purchase_items WHERE purchase_id = ?", [id]);
+    runSql(db, "DELETE FROM purchases WHERE id = ?", [id]);
+
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    console.error("DELETE /api/purchases error:", error);
+    return NextResponse.json(
+      { error: "Failed to delete purchase." },
+      { status: 500 }
+    );
+  }
+}
