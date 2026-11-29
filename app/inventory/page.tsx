@@ -52,10 +52,12 @@ export default function InventoryPage() {
   async function fetchInventory() {
     setLoading(true);
     try {
-      const res = await fetch("/api/products", { cache: "no-store" });
+      const res = await fetch("/api/inventory", { cache: "no-store" });
       const data = await parseJsonSafe(res);
       if (res.ok) {
         setItems(data.products || []);
+      } else {
+        setMessage(data.error || "Could not load inventory.");
       }
     } catch (err) {
       console.error("Failed to fetch inventory:", err);
@@ -152,31 +154,23 @@ export default function InventoryPage() {
       return;
     }
 
-    let nextStockQty = Number(target.stock_qty) || 0;
-    if (adjustType === "ADD") {
-      nextStockQty += inputVal;
-    } else if (adjustType === "SUBTRACT") {
-      nextStockQty = Math.max(0, nextStockQty - inputVal);
-    } else if (adjustType === "SET") {
-      nextStockQty = inputVal;
-    }
+    const apiMode =
+      adjustType === "ADD"
+        ? "add"
+        : adjustType === "SUBTRACT"
+        ? "remove"
+        : "set";
 
     startTransition(async () => {
       try {
-        const res = await fetch("/api/products", {
-          method: "PUT",
+        const res = await fetch("/api/inventory", {
+          method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            id: target.id,
-            sku: target.sku,
-            name: target.name,
-            category: target.category,
-            unit: target.unit,
-            cost_price: target.cost_price,
-            selling_price: target.selling_price,
-            reorder_level: target.reorder_level,
-            stock_qty: nextStockQty,
-            adjustment_reason: adjustReason.trim() || undefined,
+            product_id: target.id,
+            mode: apiMode,
+            qty: inputVal,
+            reason: adjustReason.trim() || undefined,
           }),
         });
 
@@ -185,6 +179,9 @@ export default function InventoryPage() {
           setMessage(data.error || "Could not adjust stock.");
           return;
         }
+
+        const nextStockQty =
+          typeof data.stock_qty === "number" ? data.stock_qty : inputVal;
 
         setIsAdjustModalOpen(false);
         setMessage(

@@ -1,3 +1,4 @@
+// src/app/api/payments/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { getDb, queryAll, runSql, saveDb } from "@/lib/db";
 
@@ -16,11 +17,24 @@ interface PaymentRow {
   notes: string | null;
 }
 
+function formatReferenceTag(
+  allocationType: string,
+  referenceLabel: string
+): string | null {
+  const cleanLabel = referenceLabel.trim();
+  if (allocationType === "purchase_order") {
+    return cleanLabel ? `PO ${cleanLabel}` : "Purchase Order";
+  }
+  if (allocationType === "on_account") {
+    return "On Account";
+  }
+  return null;
+}
+
 export async function GET() {
   try {
     const db = await getDb();
 
-    // Ensure payments table exists cleanly
     db.run(`
       CREATE TABLE IF NOT EXISTS payments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -146,14 +160,20 @@ export async function POST(req: NextRequest) {
     const party_id = body.party_id ? Number(body.party_id) : null;
     const manual_party_name = String(body.party_name || "").trim();
     const reference_id = body.reference_id ? Number(body.reference_id) : null;
+    const allocation_type = String(body.allocation_type || "invoice").trim();
+    const reference_label = String(body.reference_label || "").trim();
     const payment_date = String(body.payment_date || "").trim();
     const amount = Number(body.amount) || 0;
+    const credit_applied = Math.max(0, Number(body.credit_applied) || 0);
     const method = String(body.method || "Cash").trim();
-    const notes = String(body.notes || "").trim();
+    const rawNotes = String(body.notes || "").trim();
 
     if (!voucher_no || !payment_date || amount <= 0) {
       return NextResponse.json(
-        { error: "Voucher No, Date, and an Amount greater than 0 are required." },
+        {
+          error:
+            "Voucher No, Date, and an Amount greater than 0 are required.",
+        },
         { status: 400 }
       );
     }
@@ -175,7 +195,6 @@ export async function POST(req: NextRequest) {
     let resolvedPartyName = manual_party_name;
     let resolvedPartyId = party_id;
 
-    // Validate & apply against linked Sales Invoice or Purchase Bill if selected
     if (reference_id) {
       if (payment_type === "receipt") {
         const saleRows = queryAll<{
@@ -196,15 +215,21 @@ export async function POST(req: NextRequest) {
           );
         }
         const sale = saleRows[0];
-        const due = Number(sale.total_amount) - Number(sale.paid_amount);
+        const effectivePaidBefore = Number(sale.paid_amount) + credit_applied;
+        const due = Math.max(0, Number(sale.total_amount) - effectivePaidBefore);
         if (amount > due + 0.001) {
           return NextResponse.json(
-            { error: `Receipt amount exceeds invoice balance due (${due.toFixed(2)}).` },
+            {
+              error: `Receipt amount exceeds invoice balance due (${due.toFixed(2)}).`,
+            },
             { status: 400 }
           );
         }
 
-        const newPaid = Number(sale.paid_amount) + amount;
+        const newPaid = Math.min(
+          Number(sale.total_amount),
+          effectivePaidBefore + amount
+        );
         const newStatus =
           newPaid >= Number(sale.total_amount) - 0.001 ? "Paid" : "Partial";
 
@@ -240,7 +265,9 @@ export async function POST(req: NextRequest) {
         const due = Number(purchase.total_amount) - Number(purchase.paid_amount);
         if (amount > due + 0.001) {
           return NextResponse.json(
-            { error: `Payment amount exceeds purchase balance due (${due.toFixed(2)}).` },
+            {
+              error: `Payment amount exceeds purchase balance due (${due.toFixed(2)}).`,
+            },
             { status: 400 }
           );
         }
@@ -277,6 +304,12 @@ export async function POST(req: NextRequest) {
         party_type === "customer" ? "Walk-in Customer" : "General Supplier";
     }
 
+    const refTag = formatReferenceTag(allocation_type, reference_label);
+    const combinedNotes =
+      refTag && !rawNotes.includes(refTag)
+        ? [refTag, rawNotes].filter(Boolean).join(" — ")
+        : rawNotes || null;
+
     db.run(
       `INSERT INTO payments (
          voucher_no, payment_type, party_type, party_id, party_name,
@@ -292,7 +325,7 @@ export async function POST(req: NextRequest) {
         payment_date,
         amount,
         method,
-        notes || null,
+        combinedNotes,
       ]
     );
 
@@ -311,7 +344,7 @@ export async function POST(req: NextRequest) {
 export async function DELETE(req: NextRequest) {
   try {
     const id = Number(req.nextUrl.searchParams.get("id"));
-    if (!id) {
+    if (!id || id <= 0) {
       return NextResponse.json(
         { error: "Invalid voucher ID." },
         { status: 400 }
@@ -340,18 +373,20 @@ export async function DELETE(req: NextRequest) {
           );
           if (saleRows.length > 0) {
             const s = saleRows[0];
-            const revertedPaid = Math.max(0, Number(s.paid_amount) - Number(pay.amount));
+            const revertedPaid = Math.max(
+              0,
+              Number(s.paid_amount) - Number(pay.amount)
+            );
             const revertedStatus =
               revertedPaid <= 0
                 ? "Unpaid"
                 : revertedPaid >= Number(s.total_amount)
                 ? "Paid"
                 : "Partial";
-            db.run("UPDATE sales SET paid_amount = ?, status = ? WHERE id = ?", [
-              revertedPaid,
-              revertedStatus,
-              s.id,
-            ]);
+            db.run(
+              "UPDATE sales SET paid_amount = ?, status = ? WHERE id = ?",
+              [revertedPaid, revertedStatus, s.id]
+            );
           }
         } else if (pay.payment_type === "payment") {
           const purRows = queryAll<{
@@ -365,7 +400,10 @@ export async function DELETE(req: NextRequest) {
           );
           if (purRows.length > 0) {
             const p = purRows[0];
-            const revertedPaid = Math.max(0, Number(p.paid_amount) - Number(pay.amount));
+            const revertedPaid = Math.max(
+              0,
+              Number(p.paid_amount) - Number(pay.amount)
+            );
             const revertedStatus =
               revertedPaid <= 0
                 ? "Unpaid"
@@ -382,6 +420,7 @@ export async function DELETE(req: NextRequest) {
     }
 
     runSql(db, "DELETE FROM payments WHERE id = ?", [id]);
+    saveDb(db);
 
     return NextResponse.json({ success: true });
   } catch (error) {

@@ -31,6 +31,17 @@ interface ProductStockRow {
   image_url?: string | null;
 }
 
+function buildCombinedNotes(body: Record<string, unknown>): string | null {
+  const baseNotes = String(body.notes || "").trim();
+  const refs: string[] = [];
+  if (body.quotation_no) refs.push(`QTN: ${String(body.quotation_no).trim()}`);
+  if (body.order_no) refs.push(`PO: ${String(body.order_no).trim()}`); if (body.delivery_note_no) refs.push(`DN: ${String(body.delivery_note_no).trim()}`);
+  if (body.invoice_no && String(body.doc_type || "") !== "invoice") {
+    refs.push(`INV: ${String(body.invoice_no).trim()}`); }  const refPrefix = refs.length > 0 ? `[${refs.join(" | ")}]` : "";
+  const combined = [refPrefix, baseNotes].filter(Boolean).join(" ").trim();
+  return combined || null;
+}
+
 export async function GET() {
   try {
     const db = await getDb();
@@ -83,8 +94,12 @@ export async function POST(req: NextRequest) {
     const manual_customer_name = String(body.customer_name || "").trim();
     const sale_date = String(body.sale_date || "").trim();
     const paid_amount = Math.max(0, Number(body.paid_amount) || 0);
-    const notes = String(body.notes || "").trim();
-    const rawItems: SaleItemInput[] = Array.isArray(body.items) ? body.items : [];
+    // Always deduct stock on Sales Invoice creation, even when linked to a Delivery Note.
+    const deductStockOnInvoice = true;
+    const notes = buildCombinedNotes(body);
+    const rawItems: SaleItemInput[] = Array.isArray(body.items)
+      ? body.items
+      : [];
 
     if (!invoice_no || !sale_date) {
       return NextResponse.json(
@@ -137,7 +152,6 @@ export async function POST(req: NextRequest) {
       resolvedCustomerName = "Walk-in Customer";
     }
 
-    // Validate stock availability for every item before writing
     const productMap = new Map<number, ProductStockRow>();
     for (const item of validItems) {
       const prodRows = queryAll<ProductStockRow>(
@@ -152,10 +166,10 @@ export async function POST(req: NextRequest) {
         );
       }
       const prod = prodRows[0];
-      if (Number(prod.stock_qty) < item.qty) {
+      if (deductStockOnInvoice && Number(prod.stock_qty) < item.qty) {
         return NextResponse.json(
           {
-            error: `Insufficient stock for ${prod.sku} (${prod.name}). Available: ${prod.stock_qty} ${prod.unit}.`,
+            error: `Insufficient stock for ${prod.sku} (${prod.name}). Available: ${prod.stock_qty}${prod.unit}.`,
           },
           { status: 400 }
         );
@@ -168,7 +182,7 @@ export async function POST(req: NextRequest) {
       0
     );
 
-    if (paid_amount > total_amount) {
+    if (paid_amount > total_amount + 0.001) {
       return NextResponse.json(
         { error: "Paid amount cannot exceed total invoice amount." },
         { status: 400 }
@@ -176,7 +190,7 @@ export async function POST(req: NextRequest) {
     }
 
     let status = "Unpaid";
-    if (paid_amount >= total_amount && total_amount > 0) {
+    if (paid_amount >= total_amount - 0.001 && total_amount > 0) {
       status = "Paid";
     } else if (paid_amount > 0) {
       status = "Partial";
@@ -193,7 +207,7 @@ export async function POST(req: NextRequest) {
         total_amount,
         paid_amount,
         status,
-        notes || null,
+        notes,
       ]
     );
 
@@ -214,12 +228,14 @@ export async function POST(req: NextRequest) {
         [saleId, item.product_id, item.qty, item.unit_price, itemCost, lineTotal]
       );
 
-      db.run(
-        `UPDATE products
-         SET stock_qty = stock_qty - ?
-         WHERE id = ?`,
-        [item.qty, item.product_id]
-      );
+      if (deductStockOnInvoice) {
+        db.run(
+          `UPDATE products
+           SET stock_qty = stock_qty - ?
+           WHERE id = ?`,
+          [item.qty, item.product_id]
+        );
+      }
     }
 
     saveDb(db);
@@ -234,10 +250,80 @@ export async function POST(req: NextRequest) {
   }
 }
 
+export async function PATCH(req: NextRequest) {
+  try {
+    const body = await req.json();
+    const id = Number(body.id);
+    const addPayment = Math.max(0, Number(body.add_payment) || 0);
+    const creditAdjustment = Math.max(0, Number(body.credit_applied) || 0);
+
+    if (!id || id <= 0) {
+      return NextResponse.json(
+        { error: "Invalid sales invoice ID." },
+        { status: 400 }
+      );
+    }
+
+    const db = await getDb();
+    const rows = queryAll<{
+      id: number;
+      total_amount: number;
+      paid_amount: number;
+    }>(
+      db,
+      "SELECT id, total_amount, paid_amount FROM sales WHERE id = ?",
+      [id]
+    );
+
+    if (rows.length === 0) {
+      return NextResponse.json(
+        { error: "Sales invoice not found." },
+        { status: 404 }
+      );
+    }
+
+    const current = rows[0];
+    const totalAmount = Number(current.total_amount) || 0;
+    const currentPaid = Number(current.paid_amount) || 0;
+    const newPaid = Math.min(
+      totalAmount,
+      currentPaid + addPayment + creditAdjustment
+    );
+
+    let status = "Unpaid";
+    if (newPaid >= totalAmount - 0.001 && totalAmount > 0) {
+      status = "Paid";
+    } else if (newPaid > 0) {
+      status = "Partial";
+    }
+
+    db.run(
+      `UPDATE sales
+       SET paid_amount = ?, status = ?
+       WHERE id = ?`,
+      [newPaid, status, id]
+    );
+    saveDb(db);
+
+    return NextResponse.json({
+      success: true,
+      id,
+      paid_amount: newPaid,
+      status,
+    });
+  } catch (error) {
+    console.error("PATCH /api/sales error:", error);
+    return NextResponse.json(
+      { error: "Failed to update sales invoice payment." },
+      { status: 500 }
+    );
+  }
+}
+
 export async function DELETE(req: NextRequest) {
   try {
     const id = Number(req.nextUrl.searchParams.get("id"));
-    if (!id) {
+    if (!id || id <= 0) {
       return NextResponse.json(
         { error: "Invalid sales invoice ID." },
         { status: 400 }
@@ -263,6 +349,7 @@ export async function DELETE(req: NextRequest) {
 
     db.run("DELETE FROM sale_items WHERE sale_id = ?", [id]);
     runSql(db, "DELETE FROM sales WHERE id = ?", [id]);
+    saveDb(db);
 
     return NextResponse.json({ success: true });
   } catch (error) {

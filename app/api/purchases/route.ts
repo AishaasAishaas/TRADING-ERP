@@ -14,6 +14,17 @@ interface PurchaseRow {
   item_count: number;
 }
 
+interface PurchaseProductRow {
+  id: number;
+  sku: string;
+  name: string;
+  category?: string;
+  unit: string;
+  cost_price: number;
+  stock_qty: number;
+  image_url?: string | null;
+}
+
 interface PurchaseItemInput {
   product_id: number;
   qty: number;
@@ -47,17 +58,22 @@ export async function GET() {
       "SELECT id, name FROM suppliers ORDER BY name ASC"
     );
 
-    const products = queryAll<{
-      id: number;
-      sku: string;
-      name: string;
-      unit: string;
-      cost_price: number;
-      stock_qty: number;
-    }>(
-      db,
-      "SELECT id, sku, name, unit, cost_price, stock_qty FROM products ORDER BY name ASC"
-    );
+    let products: PurchaseProductRow[];
+    try {
+      products = queryAll<PurchaseProductRow>(
+        db,
+        `SELECT id, sku, name, COALESCE(category, 'General') AS category, unit, cost_price, stock_qty, image_url
+         FROM products
+         ORDER BY name ASC`
+      );
+    } catch {
+      products = queryAll<PurchaseProductRow>(
+        db,
+        `SELECT id, sku, name, COALESCE(category, 'General') AS category, unit, cost_price, stock_qty
+         FROM products
+         ORDER BY name ASC`
+      );
+    }
 
     return NextResponse.json({ purchases, suppliers, products });
   } catch (error) {

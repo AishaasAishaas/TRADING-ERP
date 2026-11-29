@@ -182,7 +182,8 @@ function parseVariationOptionsCell(
 
   const parsed: { name: string; values: string[] }[] = [];
   for (const chunk of groupChunks) {
-    const sepIndex = chunk.indexOf(":") !== -1 ? chunk.indexOf(":") : chunk.indexOf("=");
+    const sepIndex =
+      chunk.indexOf(":") !== -1 ? chunk.indexOf(":") : chunk.indexOf("=");
     if (sepIndex !== -1) {
       const grpName = chunk.slice(0, sepIndex).trim();
       const vals = chunk
@@ -265,6 +266,25 @@ function parseExcelRows(rows: Record<string, unknown>[]): {
 
     const category = getCellValue(row, ["category", "group"]) || "General";
     const unit = getCellValue(row, ["unit", "uom"]) || "pcs";
+    const cost_price =
+      parseFloat(
+        getCellValue(row, [
+          "cost_price",
+          "cost price",
+          "cost",
+          "purchase price",
+        ]) || "0"
+      ) || 0;
+    const selling_price =
+      parseFloat(
+        getCellValue(row, [
+          "selling_price",
+          "selling price",
+          "sale price",
+          "price",
+          "unit price",
+        ]) || "0"
+      ) || 0;
     const reorder_level =
       parseInt(
         getCellValue(row, [
@@ -336,8 +356,8 @@ function parseExcelRows(rows: Record<string, unknown>[]): {
       is_variable,
       variation_groups: parsedGroups,
       variants: finalVariants,
-      cost_price: 0,
-      selling_price: 0,
+      cost_price,
+      selling_price,
       stock_qty: 0,
       reorder_level,
       image_url,
@@ -377,6 +397,8 @@ export default function ProductsPage() {
   const [name, setName] = useState("");
   const [category, setCategory] = useState("General");
   const [unit, setUnit] = useState("pcs");
+  const [costPrice, setCostPrice] = useState("0");
+  const [sellingPrice, setSellingPrice] = useState("0");
   const [reorderLevel, setReorderLevel] = useState("5");
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageError, setImageError] = useState<string | null>(null);
@@ -515,6 +537,8 @@ export default function ProductsPage() {
     setName("");
     setCategory("General");
     setUnit("pcs");
+    setCostPrice("0");
+    setSellingPrice("0");
     setReorderLevel("5");
     setImageUrl(null);
     setImageError(null);
@@ -539,13 +563,17 @@ export default function ProductsPage() {
     setName(product.name);
     setCategory(product.category || "General");
     setUnit(product.unit || "pcs");
+    setCostPrice(String(product.cost_price ?? 0));
+    setSellingPrice(String(product.selling_price ?? 0));
     setReorderLevel(String(product.reorder_level ?? 5));
     setImageUrl(product.image_url || null);
     setImageError(null);
     setIsAddingInlineCategory(false);
     setInlineCategoryName("");
 
-    const existingVars = Array.isArray(product.variants) ? product.variants : [];
+    const existingVars = Array.isArray(product.variants)
+      ? product.variants
+      : [];
     const prodIsVariable = Boolean(
       product.is_variable || existingVars.length > 0
     );
@@ -789,6 +817,8 @@ export default function ProductsPage() {
         "Product Name": "Heavy Duty Carton Box 18x12",
         Category: "Packaging",
         Unit: "pcs",
+        "Cost Price": 12,
+        "Selling Price": 18,
         "Product Type": "standard",
         "Variation Options": "",
         Variants: "",
@@ -801,6 +831,8 @@ export default function ProductsPage() {
         "Product Name": "Smart Storage Drive",
         Category: "Electronics",
         Unit: "pcs",
+        "Cost Price": 85,
+        "Selling Price": 120,
         "Product Type": "variable",
         "Variation Options": "Color: Black, Silver | GB: 128GB, 256GB",
         Variants: "",
@@ -982,8 +1014,8 @@ export default function ProductsPage() {
             is_variable: isVariable,
             variation_groups: cleanVariationGroups,
             variants: cleanVariants,
-            cost_price: isEditing ? editingProduct!.cost_price : 0,
-            selling_price: isEditing ? editingProduct!.selling_price : 0,
+            cost_price: parseFloat(costPrice) || 0,
+            selling_price: parseFloat(sellingPrice) || 0,
             stock_qty: isEditing ? editingProduct!.stock_qty : 0,
             reorder_level: parseInt(reorderLevel, 10) || 5,
             image_url: imageUrl,
@@ -1525,6 +1557,36 @@ export default function ProductsPage() {
                 />
               </div>
 
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Cost Price
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={costPrice}
+                  onChange={(e) => setCostPrice(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Selling Price
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  value={sellingPrice}
+                  onChange={(e) => setSellingPrice(e.target.value)}
+                  placeholder="0.00"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+                />
+              </div>
+
               {/* Variable Product Option */}
               <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-4 space-y-3">
                 <div className="flex items-center justify-between gap-3">
@@ -1743,6 +1805,56 @@ export default function ProductsPage() {
                 )}
               </div>
 
+              {/* Product Thumbnail Upload */}
+              <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3.5 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-slate-700">
+                    Product Thumbnail{" "}
+                    <span className="text-slate-400 font-normal">
+                      (Optional, auto-compressed)
+                    </span>
+                  </label>
+                  {imageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImageUrl(null);
+                        setImageError(null);
+                      }}
+                      className="text-xs font-medium text-rose-600 hover:underline cursor-pointer"
+                    >
+                      Remove Image
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-4">
+                  {imageUrl ? (
+                    <img
+                      src={imageUrl}
+                      alt="Product preview"
+                      className="h-14 w-14 rounded-lg border border-slate-200 object-cover bg-white shrink-0"
+                    />
+                  ) : (
+                    <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-[11px] text-slate-400 shrink-0">
+                      No Img
+                    </div>
+                  )}
+
+                  <div className="flex-1">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleImageChange}
+                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border file:border-slate-300 file:bg-white file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-50 cursor-pointer"
+                    />
+                    {imageError && (
+                      <p className="mt-1 text-xs text-rose-600">{imageError}</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div className="sm:col-span-2 rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs text-slate-600">
                 {editingProduct ? (
                   <span>
@@ -1759,60 +1871,6 @@ export default function ProductsPage() {
                     <strong className="text-slate-900">0</strong>. Add stock
                     quantities through <strong>Purchases (Stock In)</strong>.
                   </span>
-                )}
-              </div>
-
-              {/* Thumbnail Upload */}
-              <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-slate-700">
-                    Product Thumbnail (Small — fits Invoice &amp; Purchase Order)
-                  </label>
-                  {imageUrl && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setImageUrl(null);
-                        setImageError(null);
-                      }}
-                      className="text-xs font-medium text-rose-600 hover:underline cursor-pointer"
-                    >
-                      Remove image
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-4">
-                  {imageUrl ? (
-                    <img
-                      src={imageUrl}
-                      alt="Product thumbnail preview"
-                      className="h-14 w-14 rounded-lg border border-slate-200 object-cover bg-white shrink-0"
-                    />
-                  ) : (
-                    <div className="flex h-14 w-14 items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-[11px] text-slate-400 shrink-0">
-                      Preview
-                    </div>
-                  )}
-
-                  <div className="flex-1 space-y-1">
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={handleImageChange}
-                      className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-md file:border file:border-slate-300 file:bg-white file:px-2.5 file:py-1.5 file:text-xs file:font-semibold file:text-slate-700 hover:file:bg-slate-100 cursor-pointer"
-                    />
-                    <p className="text-[11px] text-slate-400">
-                      Auto-resized to max 160&times;160px thumbnail so invoices and
-                      purchase orders stay compact.
-                    </p>
-                  </div>
-                </div>
-
-                {imageError && (
-                  <p className="text-xs font-medium text-rose-600">
-                    {imageError}
-                  </p>
                 )}
               </div>
 

@@ -1,3 +1,4 @@
+// src/app/api/customers/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { getDb, queryAll, runSql, SqlJsDatabase } from "../../../lib/db";
 

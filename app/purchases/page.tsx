@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useTransition } from "react";
+import React, { useEffect, useRef, useState, useTransition } from "react";
 import { useAppSettings } from "@/lib/useAppSettings";
 
 interface Purchase {
@@ -25,9 +25,11 @@ interface ProductOption {
   id: number;
   sku: string;
   name: string;
+  category?: string;
   unit: string;
   cost_price: number;
   stock_qty: number;
+  image_url?: string | null;
 }
 
 interface LineItemForm {
@@ -45,6 +47,223 @@ async function parseJsonSafe(res: Response) {
       `Invalid response from server (${res.status}). Check terminal logs.`
     );
   }
+}
+
+function formatProductLabel(prod: ProductOption) {
+  return `${prod.sku} — ${prod.name} (Stock: ${prod.stock_qty} ${prod.unit})`;
+}
+
+interface SearchableProductSelectProps {
+  products: ProductOption[];
+  value: string;
+  onChange: (newProductId: string) => void;
+  inputRef?: (el: HTMLInputElement | null) => void;
+}
+
+function SearchableProductSelect({
+  products,
+  value,
+  onChange,
+  inputRef,
+}: SearchableProductSelectProps) {
+  const selectedProduct = products.find((p) => String(p.id) === value) || null;
+  const [query, setQuery] = useState<string>(
+    selectedProduct ? formatProductLabel(selectedProduct) : ""
+  );
+  const [isOpen, setIsOpen] = useState<boolean>(false);
+  const [highlightedIndex, setHighlightedIndex] = useState<number>(0);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setQuery(selectedProduct ? formatProductLabel(selectedProduct) : "");
+    }
+  }, [selectedProduct, isOpen]);
+
+  useEffect(() => {
+    function handleClickOutside(e: MouseEvent) {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(e.target as Node)
+      ) {
+        setIsOpen(false);
+        setQuery(selectedProduct ? formatProductLabel(selectedProduct) : "");
+      }
+    }
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [selectedProduct]);
+
+  const trimmed = query.trim().toLowerCase();
+  const isShowingSelectedText =
+    selectedProduct !== null && query.trim() === formatProductLabel(selectedProduct);
+
+  const matchingProducts =
+    !trimmed || isShowingSelectedText
+      ? products
+      : products.filter((p) => {
+          const skuMatch = (p.sku || "").toLowerCase().includes(trimmed);
+          const nameMatch = (p.name || "").toLowerCase().includes(trimmed);
+          const catMatch = (p.category || "").toLowerCase().includes(trimmed);
+          return skuMatch || nameMatch || catMatch;
+        });
+
+  const visibleOptions = matchingProducts.slice(0, 60);
+
+  function selectProduct(prod: ProductOption) {
+    onChange(String(prod.id));
+    setQuery(formatProductLabel(prod));
+    setIsOpen(false);
+  }
+
+  function handleKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (!isOpen && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      setIsOpen(true);
+      setHighlightedIndex(0);
+      return;
+    }
+
+    if (!isOpen) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setHighlightedIndex((prev) =>
+        visibleOptions.length > 0 ? (prev + 1) % visibleOptions.length : 0
+      );
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setHighlightedIndex((prev) =>
+        visibleOptions.length > 0
+          ? (prev - 1 + visibleOptions.length) % visibleOptions.length
+          : 0
+      );
+    } else if (e.key === "Enter") {
+      if (visibleOptions[highlightedIndex]) {
+        e.preventDefault();
+        selectProduct(visibleOptions[highlightedIndex]);
+      }
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      setIsOpen(false);
+      setQuery(selectedProduct ? formatProductLabel(selectedProduct) : "");
+    }
+  }
+
+  return (
+    <div ref={containerRef} className="relative flex items-center gap-3">
+      {/* Product Image Thumbnail */}
+      {selectedProduct?.image_url ? (
+        <img
+          src={selectedProduct.image_url}
+          alt={selectedProduct.name}
+          className="h-11 w-11 rounded-lg border border-slate-200 object-cover bg-white shrink-0"
+        />
+      ) : (
+        <div className="flex h-11 w-11 items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white text-[10px] font-medium text-slate-400 shrink-0">
+          No Img
+        </div>
+      )}
+
+      {/* Searchable Input */}
+      <div className="relative flex-1">
+        <input
+          ref={inputRef}
+          type="text"
+          value={query}
+          onFocus={() => {
+            setIsOpen(true);
+            setHighlightedIndex(0);
+            if (selectedProduct) {
+              setQuery("");
+            }
+          }}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setIsOpen(true);
+            setHighlightedIndex(0);
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder="Type SKU, product name, or category to search..."
+          className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm bg-white text-slate-900 placeholder:text-slate-400 focus:border-emerald-500 focus:outline-none"
+        />
+
+        {/* Hidden native required helper if nothing is selected */}
+        <input
+          type="text"
+          required
+          tabIndex={-1}
+          value={value}
+          onChange={() => {}}
+          aria-hidden="true"
+          className="sr-only"
+        />
+
+        {isOpen && (
+          <div className="absolute left-0 right-0 top-full z-40 mt-1 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl divide-y divide-slate-100">
+            {visibleOptions.length === 0 ? (
+              <div className="px-3.5 py-3 text-xs text-slate-500">
+                No products match “{query}”.
+              </div>
+            ) : (
+              visibleOptions.map((prod, idx) => {
+                const isHighlighted = idx === highlightedIndex;
+                const isCurrent = String(prod.id) === value;
+                return (
+                  <button
+                    key={prod.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      selectProduct(prod);
+                    }}
+                    onMouseEnter={() => setHighlightedIndex(idx)}
+                    className={`w-full flex items-center justify-between gap-3 px-3 py-2 text-left text-sm transition cursor-pointer ${
+                      isHighlighted
+                        ? "bg-emerald-50 text-slate-900"
+                        : isCurrent
+                        ? "bg-slate-50 text-slate-900"
+                        : "bg-white text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {prod.image_url ? (
+                        <img
+                          src={prod.image_url}
+                          alt={prod.name}
+                          className="h-8 w-8 rounded border border-slate-200 object-cover bg-white shrink-0"
+                        />
+                      ) : (
+                        <div className="flex h-8 w-8 items-center justify-center rounded border border-dashed border-slate-200 bg-slate-50 text-[9px] text-slate-400 shrink-0">
+                          Img
+                        </div>
+                      )}
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-900">
+                          <span className="text-emerald-700 mr-1.5">
+                            {prod.sku}
+                          </span>
+                          {prod.name}
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          {prod.category || "General"} • Stock: {prod.stock_qty}{" "}
+                          {prod.unit}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="text-xs font-semibold text-slate-600 shrink-0">
+                      {Number(prod.cost_price || 0).toFixed(2)}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export default function PurchasesPage() {
@@ -68,6 +287,19 @@ export default function PurchasesPage() {
   const [items, setItems] = useState<LineItemForm[]>([
     { product_id: "", qty: "1", unit_cost: "0" },
   ]);
+
+  const itemSearchRefs = useRef<(HTMLInputElement | null)[]>([]);
+  const pendingFocusRowIndex = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (pendingFocusRowIndex.current !== null) {
+      const targetIdx = pendingFocusRowIndex.current;
+      pendingFocusRowIndex.current = null;
+      requestAnimationFrame(() => {
+        itemSearchRefs.current[targetIdx]?.focus();
+      });
+    }
+  }, [items.length]);
 
   async function fetchData() {
     setLoading(true);
@@ -100,14 +332,7 @@ export default function PurchasesPage() {
     setPaidAmount("0");
     setNotes("");
 
-    const defaultProd = products[0];
-    setItems([
-      {
-        product_id: defaultProd ? String(defaultProd.id) : "",
-        qty: "1",
-        unit_cost: defaultProd ? String(defaultProd.cost_price || 0) : "0",
-      },
-    ]);
+    setItems([{ product_id: "", qty: "1", unit_cost: "0" }]);
     setIsModalOpen(true);
   }
 
@@ -138,16 +363,27 @@ export default function PurchasesPage() {
     );
   }
 
-  function addItemRow() {
-    const defaultProd = products[0];
-    setItems((prev) => [
-      ...prev,
-      {
-        product_id: defaultProd ? String(defaultProd.id) : "",
-        qty: "1",
-        unit_cost: defaultProd ? String(defaultProd.cost_price || 0) : "0",
-      },
-    ]);
+  function addItemRow(focusNewRow = false) {
+    setItems((prev) => {
+      if (focusNewRow) {
+        pendingFocusRowIndex.current = prev.length;
+      }
+      return [...prev, { product_id: "", qty: "1", unit_cost: "0" }];
+    });
+  }
+
+  function handleRowEnterKey(
+    e: React.KeyboardEvent<HTMLInputElement>,
+    index: number
+  ) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (index === items.length - 1) {
+        addItemRow(true);
+      } else {
+        itemSearchRefs.current[index + 1]?.focus();
+      }
+    }
   }
 
   function removeItemRow(index: number) {
@@ -415,246 +651,266 @@ export default function PurchasesPage() {
 
       {/* Record New Purchase Modal */}
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto">
-          <div className="w-full max-w-3xl rounded-xl border border-slate-200 bg-white p-6 shadow-xl my-8">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3 mb-5">
-              <h3 className="text-lg font-semibold text-slate-900">
-                Record New Purchase (Stock In)
-              </h3>
-              <button
-                type="button"
-                onClick={() => setIsModalOpen(false)}
-                className="text-sm font-medium text-slate-400 hover:text-slate-700 cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            <form onSubmit={handleSavePurchase} className="space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Purchase Invoice # *
-                  </label>
-                  <input
-                    required
-                    value={invoiceNo}
-                    onChange={(e) => setInvoiceNo(e.target.value)}
-                    placeholder={`${settings.purchase_prefix || "PUR-"}0001`}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Supplier *
-                  </label>
-                  <select
-                    required
-                    value={supplierId}
-                    onChange={(e) => setSupplierId(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-emerald-500 focus:outline-none"
-                  >
-                    {suppliers.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Purchase Date *
-                  </label>
-                  <input
-                    type="date"
-                    required
-                    value={purchaseDate}
-                    onChange={(e) => setPurchaseDate(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              {/* Line Items */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold uppercase text-slate-500">
-                    Purchased Items (Quantity × Unit Cost)
-                  </label>
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-6 overflow-y-auto">
+          <div className="w-full max-w-6xl min-h-[85vh] rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-2xl my-4 max-h-[94vh] overflow-y-auto flex flex-col justify-between">
+            <form
+              onSubmit={handleSavePurchase}
+              className="flex flex-col justify-between min-h-[78vh] space-y-7"
+            >
+              <div className="space-y-7">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+                  <div>
+                    <h3 className="text-xl font-bold text-slate-900">
+                      Record New Purchase (Stock In)
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Search and select items, set quantity and unit cost, and
+                      press <strong className="text-slate-700">Enter</strong> on a
+                      row to jump straight to the next item
+                    </p>
+                  </div>
                   <button
                     type="button"
-                    onClick={addItemRow}
-                    className="text-xs font-semibold text-emerald-700 hover:underline cursor-pointer"
+                    onClick={() => setIsModalOpen(false)}
+                    className="text-base font-medium text-slate-400 hover:text-slate-700 cursor-pointer px-2 py-1"
                   >
-                    + Add Item Row
+                    ✕
                   </button>
                 </div>
 
-                {/* Column Headers for Desktop */}
-                <div className="hidden sm:grid grid-cols-12 gap-2 px-2.5 text-[11px] font-semibold uppercase tracking-wide text-slate-400">
-                  <div className="col-span-5">Product</div>
-                  <div className="col-span-2">Quantity</div>
-                  <div className="col-span-2">Unit Cost</div>
-                  <div className="col-span-2 text-right">Line Total</div>
-                  <div className="col-span-1" />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      Purchase Invoice # *
+                    </label>
+                    <input
+                      required
+                      value={invoiceNo}
+                      onChange={(e) => setInvoiceNo(e.target.value)}
+                      placeholder={`${settings.purchase_prefix || "PUR-"}0001`}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      Supplier *
+                    </label>
+                    <select
+                      required
+                      value={supplierId}
+                      onChange={(e) => setSupplierId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm bg-white focus:border-emerald-500 focus:outline-none"
+                    >
+                      {suppliers.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      Purchase Date *
+                    </label>
+                    <input
+                      type="date"
+                      required
+                      value={purchaseDate}
+                      onChange={(e) => setPurchaseDate(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
                 </div>
 
-                <div className="space-y-2">
-                  {items.map((row, idx) => {
-                    const lineTotal =
-                      (parseInt(row.qty, 10) || 0) *
-                      (parseFloat(row.unit_cost) || 0);
+                {/* Line Items */}
+                <div className="space-y-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                      Purchased Items (Quantity × Unit Cost)
+                    </label>
+                    <span className="text-xs text-slate-400">
+                      Tip: Press Enter in Quantity or Unit Cost to add next item
+                    </span>
+                  </div>
 
-                    return (
-                      <div
-                        key={idx}
-                        className="grid grid-cols-12 gap-2 items-center rounded-lg border border-slate-200 p-2.5 bg-slate-50/60"
-                      >
-                        <div className="col-span-12 sm:col-span-5">
-                          <label className="block sm:hidden text-[11px] font-medium text-slate-500 mb-1">
-                            Product
-                          </label>
-                          <select
-                            required
-                            value={row.product_id}
-                            onChange={(e) =>
-                              handleProductChange(idx, e.target.value)
-                            }
-                            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm bg-white focus:border-emerald-500 focus:outline-none"
-                          >
-                            {products.map((prod) => (
-                              <option key={prod.id} value={prod.id}>
-                                {prod.sku} — {prod.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                  <div className="space-y-3.5">
+                    {items.map((row, idx) => {
+                      const lineTotal =
+                        (parseInt(row.qty, 10) || 0) *
+                        (parseFloat(row.unit_cost) || 0);
 
-                        <div className="col-span-4 sm:col-span-2">
-                          <label className="block sm:hidden text-[11px] font-medium text-slate-500 mb-1">
-                            Quantity
-                          </label>
-                          <input
-                            type="number"
-                            min="1"
-                            required
-                            aria-label="Quantity"
-                            value={row.qty}
-                            onChange={(e) =>
-                              updateItemField(idx, "qty", e.target.value)
-                            }
-                            placeholder="Qty"
-                            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm bg-white focus:border-emerald-500 focus:outline-none"
-                          />
-                        </div>
+                      return (
+                        <div
+                          key={idx}
+                          className="grid grid-cols-12 gap-3.5 items-end rounded-xl border border-slate-200 p-4 bg-slate-50/70"
+                        >
+                          <div className="col-span-12 lg:col-span-5">
+                            <label className="block text-[11px] font-semibold uppercase text-slate-500 mb-1.5">
+                              Item / Product #{idx + 1}
+                            </label>
+                            <SearchableProductSelect
+                              products={products}
+                              value={row.product_id}
+                              onChange={(newId) =>
+                                handleProductChange(idx, newId)
+                              }
+                              inputRef={(el) => {
+                                itemSearchRefs.current[idx] = el;
+                              }}
+                            />
+                          </div>
 
-                        <div className="col-span-4 sm:col-span-2">
-                          <label className="block sm:hidden text-[11px] font-medium text-slate-500 mb-1">
-                            Unit Cost
-                          </label>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            required
-                            aria-label="Unit Cost"
-                            value={row.unit_cost}
-                            onChange={(e) =>
-                              updateItemField(idx, "unit_cost", e.target.value)
-                            }
-                            placeholder="Unit Cost"
-                            className="w-full rounded-lg border border-slate-300 px-2.5 py-1.5 text-sm bg-white focus:border-emerald-500 focus:outline-none"
-                          />
-                        </div>
+                          <div className="col-span-6 sm:col-span-3 lg:col-span-2">
+                            <label className="block text-[11px] font-semibold uppercase text-slate-500 mb-1.5">
+                              Quantity
+                            </label>
+                            <input
+                              type="number"
+                              min="1"
+                              required
+                              aria-label="Quantity"
+                              value={row.qty}
+                              onChange={(e) =>
+                                updateItemField(idx, "qty", e.target.value)
+                              }
+                              onKeyDown={(e) => handleRowEnterKey(e, idx)}
+                              placeholder="Qty"
+                              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm bg-white focus:border-emerald-500 focus:outline-none"
+                            />
+                          </div>
 
-                        <div className="col-span-3 sm:col-span-2 text-right text-sm font-semibold text-slate-800">
-                          {formatMoney(lineTotal)}
-                        </div>
+                          <div className="col-span-6 sm:col-span-3 lg:col-span-2">
+                            <label className="block text-[11px] font-semibold uppercase text-slate-500 mb-1.5">
+                              Unit Cost
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              required
+                              aria-label="Unit Cost"
+                              value={row.unit_cost}
+                              onChange={(e) =>
+                                updateItemField(
+                                  idx,
+                                  "unit_cost",
+                                  e.target.value
+                                )
+                              }
+                              onKeyDown={(e) => handleRowEnterKey(e, idx)}
+                              placeholder="Unit Cost"
+                              className="w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm bg-white focus:border-emerald-500 focus:outline-none"
+                            />
+                          </div>
 
-                        <div className="col-span-1 text-right">
-                          {items.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => removeItemRow(idx)}
-                              className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
-                            >
-                              ✕
-                            </button>
-                          )}
+                          <div className="col-span-10 sm:col-span-5 lg:col-span-2 text-right">
+                            <span className="block text-[11px] font-semibold uppercase text-slate-400 mb-1.5">
+                              Line Total
+                            </span>
+                            <span className="text-sm font-bold text-slate-900">
+                              {formatMoney(lineTotal)}
+                            </span>
+                          </div>
+
+                          <div className="col-span-2 sm:col-span-1 lg:col-span-1 text-right pb-1.5">
+                            {items.length > 1 && (
+                              <button
+                                type="button"
+                                onClick={() => removeItemRow(idx)}
+                                title="Remove item"
+                                className="text-xs font-semibold text-rose-600 hover:underline cursor-pointer"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
+
+                  {/* Direct Add Row Button right underneath the items */}
+                  <div className="pt-1">
+                    <button
+                      type="button"
+                      onClick={() => addItemRow(true)}
+                      className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-emerald-400 bg-emerald-50/70 px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-100/80 transition cursor-pointer"
+                    >
+                      <span>+ Add Another Item Row</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
               {/* Payment & Notes */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 border-t border-slate-100">
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Paid Now
-                  </label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={paidAmount}
-                    onChange={(e) => setPaidAmount(e.target.value)}
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
-                  />
+              <div className="space-y-6 pt-5 border-t border-slate-100">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      Paid Now
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={paidAmount}
+                      onChange={(e) => setPaidAmount(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                      Notes
+                    </label>
+                    <input
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Optional supplier bill note"
+                      className="w-full rounded-lg border border-slate-300 px-3.5 py-2.5 text-sm focus:border-emerald-500 focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 flex flex-col justify-center space-y-2">
+                    <div className="flex justify-between text-xs text-slate-600">
+                      <span>Grand Total:</span>
+                      <span className="font-bold text-slate-900 text-sm">
+                        {formatMoney(draftTotal)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-xs text-slate-600">
+                      <span>Paid Now:</span>
+                      <span className="font-semibold text-emerald-700">
+                        -{formatMoney(paidNowNum)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-xs text-slate-600 pt-1.5 border-t border-slate-200">
+                      <span>Balance Due:</span>
+                      <span className="font-bold text-rose-600">
+                        {formatMoney(balanceDueNum)}
+                      </span>
+                    </div>
+                  </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-medium text-slate-600 mb-1">
-                    Notes
-                  </label>
-                  <input
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Optional supplier bill note"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
-                  />
+                <div className="flex justify-end gap-3 pt-4 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsModalOpen(false)}
+                    className="rounded-lg border border-slate-300 bg-white px-5 py-2.5 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isPending}
+                    className="rounded-lg bg-emerald-600 px-6 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition cursor-pointer"
+                  >
+                    {isPending ? "Saving..." : "Save Purchase & Add Stock"}
+                  </button>
                 </div>
-
-                <div className="rounded-lg bg-slate-50 border border-slate-200 p-3 flex flex-col justify-center space-y-1">
-                  <div className="flex justify-between text-xs text-slate-500">
-                    <span>Grand Total:</span>
-                    <span className="font-bold text-slate-900 text-sm">
-                      {formatMoney(draftTotal)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500">
-                    <span>Paid Now:</span>
-                    <span className="font-semibold text-emerald-700">
-                      -{formatMoney(paidNowNum)}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-xs text-slate-500 pt-1 border-t border-slate-200">
-                    <span>Balance Due:</span>
-                    <span className="font-semibold text-rose-600">
-                      {formatMoney(balanceDueNum)}
-                    </span>
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-3 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsModalOpen(false)}
-                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={isPending}
-                  className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 transition cursor-pointer"
-                >
-                  {isPending ? "Saving..." : "Save Purchase & Add Stock"}
-                </button>
               </div>
             </form>
           </div>
