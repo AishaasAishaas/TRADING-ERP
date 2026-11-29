@@ -3,7 +3,11 @@
 import React, { useEffect, useMemo, useState, useTransition } from "react";
 import { useAppSettings } from "@/lib/useAppSettings";
 
-type AllocationType = "invoice" | "purchase_order" | "on_account";
+type AllocationType =
+  | "invoice"
+  | "credit_note"
+  | "purchase_order"
+  | "on_account";
 
 interface PaymentVoucher {
   id: number | string;
@@ -139,6 +143,14 @@ function isOnAccountVoucher(v: PaymentVoucher): boolean {
   return !ref || ref === "on account";
 }
 
+function isCreditNoteVoucher(v: PaymentVoucher): boolean {
+  if (v.payment_type !== "receipt") return false;
+  if (v.allocation_type === "credit_note") return true;
+  const methodText = String(v.method || "").toLowerCase();
+  const notesText = String(v.notes || "").toLowerCase();
+  return methodText.includes("credit note") || notesText.startsWith("credit note");
+}
+
 function normalizePartyName(name: string | null | undefined): string {
   return String(name || "")
     .trim()
@@ -178,7 +190,6 @@ export default function PaymentsPage() {
   const [workflowOrders, setWorkflowOrders] = useState<WorkflowRefDoc[]>([]);
   const [creditNotes, setCreditNotes] = useState<WorkflowRefDoc[]>([]);
   const [salesReturns, setSalesReturns] = useState<WorkflowRefDoc[]>([]);
-  const [allInvoices, setAllInvoices] = useState<WorkflowRefDoc[]>([]);
 
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<
@@ -211,18 +222,6 @@ export default function PaymentsPage() {
       setWorkflowOrders(localDocs.filter((d) => d.doc_type === "order"));
       setCreditNotes(localDocs.filter((d) => d.doc_type === "credit_note"));
       setSalesReturns(localDocs.filter((d) => d.doc_type === "sales_return"));
-      setAllInvoices(localDocs.filter((d) => d.doc_type === "invoice"));
-
-      const creditByInvoiceNo = new Map<string, number>();
-      for (const cn of localDocs) {
-        if (cn.doc_type === "credit_note" && cn.invoice_no) {
-          const k = String(cn.invoice_no).trim().toUpperCase();
-          creditByInvoiceNo.set(
-            k,
-            (creditByInvoiceNo.get(k) || 0) + (Number(cn.total_amount) || 0)
-          );
-        }
-      }
 
       const localVouchers = readLocalVouchers();
       const res = await fetch("/api/payments", { cache: "no-store" });
@@ -255,8 +254,6 @@ export default function PaymentsPage() {
           s.customer_id && Number(s.customer_id) > 0
             ? Number(s.customer_id)
             : customerIdByNormName.get(normName) ?? null;
-        const invKey = String(s.invoice_no || "").trim().toUpperCase();
-        const extraCredit = creditByInvoiceNo.get(invKey) || 0;
         return {
           ...s,
           customer_id: matchedCustId,
@@ -265,7 +262,7 @@ export default function PaymentsPage() {
               ? customerNameById.get(matchedCustId)!
               : s.customer_name || "Walk-in Customer",
           total_amount: Number(s.total_amount) || 0,
-          paid_amount: (Number(s.paid_amount) || 0) + extraCredit,
+          paid_amount: Number(s.paid_amount) || 0,
         };
       });
 
@@ -280,8 +277,7 @@ export default function PaymentsPage() {
             .trim()
             .toUpperCase();
           const total = Number(d.total_amount) || 0;
-          const paid =
-            (Number(d.paid_amount) || 0) + (creditByInvoiceNo.get(docKey) || 0);
+          const paid = Number(d.paid_amount) || 0;
           return (
             total - paid > 0.001 &&
             docKey.length > 0 &&
@@ -304,9 +300,7 @@ export default function PaymentsPage() {
                 ? customerNameById.get(matchedCustId)!
                 : d.customer_name || "Walk-in Customer",
             total_amount: Number(d.total_amount) || 0,
-            paid_amount:
-              (Number(d.paid_amount) || 0) +
-              (creditByInvoiceNo.get(docKey) || 0),
+            paid_amount: Number(d.paid_amount) || 0,
             is_local_invoice: true,
           };
         });
@@ -334,7 +328,6 @@ export default function PaymentsPage() {
       setWorkflowOrders(localDocs.filter((d) => d.doc_type === "order"));
       setCreditNotes(localDocs.filter((d) => d.doc_type === "credit_note"));
       setSalesReturns(localDocs.filter((d) => d.doc_type === "sales_return"));
-      setAllInvoices(localDocs.filter((d) => d.doc_type === "invoice"));
       const fallbackCustomers = await fetchCustomersFallback();
       setCustomers(fallbackCustomers);
       setPayments(readLocalVouchers());
@@ -391,9 +384,11 @@ export default function PaymentsPage() {
     }
 
     const onFileCnByKey = new Map<string, number>();
+    let totalCreditNotesIssued = 0;
     for (const cn of creditNotes) {
       const amt = Number(cn.total_amount) || 0;
       if (amt <= 0) continue;
+      totalCreditNotesIssued += amt;
       for (const k of keysForParty(cn.customer_id, cn.customer_name)) {
         onFileCnByKey.set(k, (onFileCnByKey.get(k) || 0) + amt);
       }
@@ -408,80 +403,60 @@ export default function PaymentsPage() {
       }
     }
 
-    const rawAdvanceByKey = new Map<string, number>();
+    const advanceByKey = new Map<string, number>();
+    const creditUsedByKey = new Map<string, number>();
+    let totalCreditUsedGlobal = 0;
+
     for (const v of payments) {
-      if (!isOnAccountVoucher(v)) continue;
+      if (v.payment_type !== "receipt") continue;
       const amt = Number(v.amount) || 0;
       if (amt <= 0) continue;
-      for (const k of keysForParty(v.party_id, v.party_name)) {
-        rawAdvanceByKey.set(k, (rawAdvanceByKey.get(k) || 0) + amt);
-      }
-    }
 
-    const invoiceTotalByNo = new Map<string, number>();
-    const invoicePaidByNo = new Map<string, number>();
-    for (const inv of allInvoices) {
-      const k = String(inv.doc_no || "").trim().toUpperCase();
-      if (!k) continue;
-      invoiceTotalByNo.set(k, Number(inv.total_amount) || 0);
-      invoicePaidByNo.set(k, Number(inv.paid_amount) || 0);
-    }
-
-    const rawCreditByKey = new Map<string, number>();
-    for (const cn of creditNotes) {
-      const amt = Number(cn.total_amount) || 0;
-      if (amt <= 0) continue;
-      const invKey = String(cn.invoice_no || "").trim().toUpperCase();
-      let unusedCn = amt;
-      if (invKey && invoiceTotalByNo.has(invKey)) {
-        const invGap = Math.max(
-          0,
-          (invoiceTotalByNo.get(invKey) || 0) - (invoicePaidByNo.get(invKey) || 0)
-        );
-        unusedCn = Math.max(0, amt - invGap);
-      }
-      if (unusedCn > 0) {
-        for (const k of keysForParty(cn.customer_id, cn.customer_name)) {
-          rawCreditByKey.set(k, (rawCreditByKey.get(k) || 0) + unusedCn);
+      if (isCreditNoteVoucher(v)) {
+        totalCreditUsedGlobal += amt;
+        for (const k of keysForParty(v.party_id, v.party_name)) {
+          creditUsedByKey.set(k, (creditUsedByKey.get(k) || 0) + amt);
+        }
+      } else if (isOnAccountVoucher(v)) {
+        for (const k of keysForParty(v.party_id, v.party_name)) {
+          advanceByKey.set(k, (advanceByKey.get(k) || 0) + amt);
         }
       }
     }
 
     const allKeys = new Set<string>([
-      ...rawAdvanceByKey.keys(),
-      ...rawCreditByKey.keys(),
+      ...advanceByKey.keys(),
       ...onFileCnByKey.keys(),
       ...onFileSrByKey.keys(),
+      ...creditUsedByKey.keys(),
     ]);
 
     for (const k of allKeys) {
-      const rawAdv = rawAdvanceByKey.get(k) || 0;
-      const rawCn = rawCreditByKey.get(k) || 0;
-
-      const custOpenGap = openSales
-        .filter((s) => keysForParty(s.customer_id, s.customer_name).includes(k))
-        .reduce(
-          (sum, s) =>
-            sum + Math.max(0, Number(s.total_amount) - Number(s.paid_amount)),
-          0
-        );
-
-      const usedCn = Math.min(rawCn, custOpenGap);
-      const remCn = Math.max(0, rawCn - usedCn);
-      const remGapAfterCn = Math.max(0, custOpenGap - usedCn);
-      const usedAdv = Math.min(rawAdv, remGapAfterCn);
-      const remAdv = Math.max(0, rawAdv - usedAdv);
-
       const entry = getOrCreate(k);
-      entry.advance = remAdv;
-      entry.creditNote = remCn;
-      entry.total = remAdv + remCn;
-      entry.creditNotesOnFile = onFileCnByKey.get(k) || 0;
+      const issuedCn = onFileCnByKey.get(k) || 0;
+      const usedCn = creditUsedByKey.get(k) || 0;
+      entry.creditNote = Math.max(0, issuedCn - usedCn);
+      entry.advance = advanceByKey.get(k) || 0;
+      entry.total = entry.creditNote + entry.advance;
+      entry.creditNotesOnFile = issuedCn;
       entry.returnsOnFile = onFileSrByKey.get(k) || 0;
     }
 
+    const unusedCreditNotesGlobal = Math.max(
+      0,
+      totalCreditNotesIssued - totalCreditUsedGlobal
+    );
+
+    byKey.set("__global_unused_credit__", {
+      advance: 0,
+      creditNote: unusedCreditNotesGlobal,
+      total: unusedCreditNotesGlobal,
+      creditNotesOnFile: totalCreditNotesIssued,
+      returnsOnFile: 0,
+    });
+
     return byKey;
-  }, [payments, creditNotes, salesReturns, allInvoices, openSales, customers]);
+  }, [payments, creditNotes, salesReturns, customers]);
 
   function getCustomerCreditBreakdown(
     selectedPartyId: string,
@@ -529,11 +504,10 @@ export default function PaymentsPage() {
     const voucherAdvance = payments
       .filter(isOnAccountVoucher)
       .reduce((sum, v) => sum + (Number(v.amount) || 0), 0);
-    const unlinkedCredit = creditNotes
-      .filter((cn) => !cn.invoice_no)
-      .reduce((sum, cn) => sum + (Number(cn.total_amount) || 0), 0);
-    return voucherAdvance + unlinkedCredit;
-  }, [payments, creditNotes]);
+    const unusedCredit =
+      creditBreakdownByCustomer.get("__global_unused_credit__")?.creditNote || 0;
+    return voucherAdvance + unusedCredit;
+  }, [payments, creditBreakdownByCustomer]);
 
   function openVoucherModal(type: "receipt" | "payment") {
     setMessage(null);
@@ -573,6 +547,11 @@ export default function PaymentsPage() {
   function handleAllocationTypeChange(newAlloc: AllocationType) {
     setAllocationType(newAlloc);
     setReferenceId("");
+    if (newAlloc === "credit_note") {
+      setMethod("Credit Note");
+    } else if (method === "Credit Note") {
+      setMethod("Cash");
+    }
   }
 
   function handleReferenceChange(newRefId: string) {
@@ -580,7 +559,7 @@ export default function PaymentsPage() {
     if (!newRefId) return;
 
     if (paymentType === "receipt") {
-      if (allocationType === "invoice") {
+      if (allocationType === "invoice" || allocationType === "credit_note") {
         const sale = openSales.find((s) => String(s.id) === newRefId);
         if (sale) {
           if (sale.customer_id) {
@@ -597,9 +576,13 @@ export default function PaymentsPage() {
           const custCredit = getCustomerCreditBreakdown(
             sale.customer_id ? String(sale.customer_id) : "",
             sale.customer_name
-          ).total;
-          const suggested = custCredit > 0 ? Math.min(due, custCredit) : due;
-          setAmount(suggested.toFixed(2));
+          );
+          if (allocationType === "credit_note") {
+            const suggestedCn = Math.min(due, custCredit.creditNote);
+            setAmount(suggestedCn > 0 ? suggestedCn.toFixed(2) : "");
+          } else {
+            setAmount(due.toFixed(2));
+          }
         }
       } else if (allocationType === "purchase_order") {
         const order = workflowOrders.find((o) => String(o.id) === newRefId);
@@ -638,8 +621,11 @@ export default function PaymentsPage() {
         ? customers.find((c) => String(c.id) === partyId)
         : suppliers.find((s) => String(s.id) === partyId);
 
+    const isInvoiceLikeAlloc =
+      allocationType === "invoice" || allocationType === "credit_note";
+
     const selectedSale =
-      paymentType === "receipt" && allocationType === "invoice" && referenceId
+      paymentType === "receipt" && isInvoiceLikeAlloc && referenceId
         ? openSales.find((s) => String(s.id) === referenceId) || null
         : null;
 
@@ -655,7 +641,20 @@ export default function PaymentsPage() {
         Number(selectedSale.total_amount) - Number(selectedSale.paid_amount);
       if (parsedAmount > due + 0.001) {
         setMessage(
-          `Receipt amount exceeds invoice balance due (${formatMoney(due)}).`
+          `Amount exceeds invoice balance due (${formatMoney(due)}).`
+        );
+        return;
+      }
+    }
+
+    if (paymentType === "receipt" && allocationType === "credit_note") {
+      const availCn = getCustomerCreditBreakdown(
+        partyId || (selectedSale?.customer_id ? String(selectedSale.customer_id) : ""),
+        selectedSale?.customer_name || manualPartyName
+      ).creditNote;
+      if (parsedAmount > availCn + 0.001) {
+        setMessage(
+          `Credit note amount exceeds available credit (${formatMoney(availCn)}).`
         );
         return;
       }
@@ -673,7 +672,7 @@ export default function PaymentsPage() {
     let refLabel = "On Account";
     let refLabelForApi = "";
     if (paymentType === "receipt") {
-      if (allocationType === "invoice" && selectedSale) {
+      if (isInvoiceLikeAlloc && selectedSale) {
         refLabel = selectedSale.invoice_no;
         refLabelForApi = selectedSale.invoice_no;
       } else if (allocationType === "purchase_order" && selectedOrder) {
@@ -688,8 +687,11 @@ export default function PaymentsPage() {
 
     const normalizedVoucherNo = voucherNo.trim().toUpperCase();
     const isLocalInvoice = Boolean(selectedSale?.is_local_invoice);
+    const isCreditAlloc =
+      paymentType === "receipt" && allocationType === "credit_note";
     const isLocalOrPoAllocation =
       isLocalInvoice ||
+      isCreditAlloc ||
       allocationType === "purchase_order" ||
       allocationType === "on_account";
 
@@ -707,39 +709,41 @@ export default function PaymentsPage() {
         let savedToApi = false;
         let apiErrorText = "";
 
-        try {
-          const res = await fetch("/api/payments", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              voucher_no: normalizedVoucherNo,
-              payment_type: paymentType,
-              party_id: partyId
-                ? Number(partyId)
-                : selectedSale?.customer_id ?? selectedOrder?.customer_id ?? null,
-              party_name: partyId ? "" : resolvedPartyName,
-              allocation_type: allocationType,
-              reference_id: numericRefId,
-              reference_label: refLabelForApi,
-              payment_date: paymentDate,
-              amount: parsedAmount,
-              method,
-              notes: notes.trim(),
-            }),
-          });
+        if (!isCreditAlloc) {
+          try {
+            const res = await fetch("/api/payments", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                voucher_no: normalizedVoucherNo,
+                payment_type: paymentType,
+                party_id: partyId
+                  ? Number(partyId)
+                  : selectedSale?.customer_id ?? selectedOrder?.customer_id ?? null,
+                party_name: partyId ? "" : resolvedPartyName,
+                allocation_type: allocationType,
+                reference_id: numericRefId,
+                reference_label: refLabelForApi,
+                payment_date: paymentDate,
+                amount: parsedAmount,
+                method,
+                notes: notes.trim(),
+              }),
+            });
 
-          const data = await parseJsonSafe(res);
-          if (!res.ok) {
+            const data = await parseJsonSafe(res);
+            if (!res.ok) {
+              apiErrorText =
+                data.details || data.error || "Failed to record transaction.";
+            } else {
+              savedToApi = true;
+            }
+          } catch (apiErr) {
             apiErrorText =
-              data.details || data.error || "Failed to record transaction.";
-          } else {
-            savedToApi = true;
+              apiErr instanceof Error
+                ? apiErr.message
+                : "Failed to record transaction.";
           }
-        } catch (apiErr) {
-          apiErrorText =
-            apiErr instanceof Error
-              ? apiErr.message
-              : "Failed to record transaction.";
         }
 
         if (!savedToApi && !isLocalOrPoAllocation && paymentType === "payment") {
@@ -749,7 +753,7 @@ export default function PaymentsPage() {
 
         if (
           paymentType === "receipt" &&
-          allocationType === "invoice" &&
+          isInvoiceLikeAlloc &&
           selectedSale
         ) {
           const localDocs = readLocalWorkflowDocs();
@@ -781,6 +785,12 @@ export default function PaymentsPage() {
           writeLocalWorkflowDocs(updatedDocs);
         }
 
+        const effectiveMethod = isCreditAlloc ? "Credit Note" : method;
+        const effectiveNotes =
+          isCreditAlloc && !notes.trim().toLowerCase().startsWith("credit note")
+            ? ["Credit Note Adjustment", notes.trim()].filter(Boolean).join(" — ")
+            : notes.trim() || null;
+
         const localVoucher: PaymentVoucher = {
           id: `vch-${Date.now()}`,
           voucher_no: normalizedVoucherNo,
@@ -799,8 +809,8 @@ export default function PaymentsPage() {
           reference_invoice_no: refLabel,
           payment_date: paymentDate,
           amount: parsedAmount,
-          method,
-          notes: notes.trim() || null,
+          method: effectiveMethod,
+          notes: effectiveNotes,
           is_local_doc: !savedToApi || isLocalOrPoAllocation,
         };
 
@@ -809,13 +819,17 @@ export default function PaymentsPage() {
         setIsModalOpen(false);
         setMessage(
           paymentType === "receipt"
-            ? `Customer receipt ${normalizedVoucherNo} recorded${
-                selectedSale
-                  ? ` against invoice ${selectedSale.invoice_no}`
-                  : selectedOrder
-                  ? ` against PO ${selectedOrder.doc_no}`
-                  : " as On Account advance"
-              }.`
+            ? isCreditAlloc
+              ? `Credit note adjustment ${normalizedVoucherNo} (${formatMoney(parsedAmount)}) applied${
+                  selectedSale ? ` to invoice ${selectedSale.invoice_no}` : ""
+                }.`
+              : `Customer receipt ${normalizedVoucherNo} recorded${
+                  selectedSale
+                    ? ` against invoice ${selectedSale.invoice_no}`
+                    : selectedOrder
+                    ? ` against PO ${selectedOrder.doc_no}`
+                    : " as On Account advance"
+                }.`
             : `Supplier payment ${normalizedVoucherNo} recorded.`
         );
         await fetchData();
@@ -867,7 +881,7 @@ export default function PaymentsPage() {
   }
 
   const totalReceipts = payments
-    .filter((p) => p.payment_type === "receipt")
+    .filter((p) => p.payment_type === "receipt" && !isCreditNoteVoucher(p))
     .reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
 
   const totalSupplierPayments = payments
@@ -939,7 +953,8 @@ export default function PaymentsPage() {
     : openPurchases;
 
   const activeSelectedSale =
-    allocationType === "invoice" && referenceId
+    (allocationType === "invoice" || allocationType === "credit_note") &&
+    referenceId
       ? openSales.find((s) => String(s.id) === referenceId) || null
       : null;
 
@@ -950,7 +965,7 @@ export default function PaymentsPage() {
           Payments & Receipts
         </h2>
         <p className="text-sm text-slate-500">
-          Record customer receipts against Sales Invoices, Purchase Orders, or On Account advances, and pay open Purchase Bills
+          Record customer receipts, apply Credit Notes manually against open Sales Invoices, or track On Account advances and supplier payments
         </p>
       </div>
 
@@ -979,7 +994,7 @@ export default function PaymentsPage() {
 
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <p className="text-xs font-medium uppercase text-slate-400">
-            Advance / On Account
+            Available Credit / Advance
           </p>
           <p className="mt-2 text-2xl font-bold text-sky-600">
             {formatMoney(totalOnAccountAdvance)}
@@ -1112,14 +1127,8 @@ export default function PaymentsPage() {
                 <tbody className="divide-y divide-slate-100">
                   {filteredPayments.map((v) => {
                     const isReceipt = v.payment_type === "receipt";
-                    const isAdvance = isOnAccountVoucher(v);
-                    const partyCredit =
-                      isReceipt && !isAdvance
-                        ? getCustomerCreditBreakdown(
-                            v.party_id ? String(v.party_id) : "",
-                            v.party_name
-                          ).total
-                        : 0;
+                    const isCreditVoucher = isCreditNoteVoucher(v);
+                    const isAdvance = !isCreditVoucher && isOnAccountVoucher(v);
 
                     return (
                       <tr key={String(v.id)} className="hover:bg-slate-50">
@@ -1130,14 +1139,18 @@ export default function PaymentsPage() {
                         <td className="py-3">
                           <span
                             className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                              isAdvance
+                              isCreditVoucher
+                                ? "bg-purple-50 text-purple-700"
+                                : isAdvance
                                 ? "bg-sky-50 text-sky-700"
                                 : isReceipt
                                 ? "bg-emerald-50 text-emerald-700"
                                 : "bg-rose-50 text-rose-700"
                             }`}
                           >
-                            {isAdvance
+                            {isCreditVoucher
+                              ? "Credit Note Applied"
+                              : isAdvance
                               ? "Advance (On Account)"
                               : isReceipt
                               ? "Receipt (In)"
@@ -1145,12 +1158,7 @@ export default function PaymentsPage() {
                           </span>
                         </td>
                         <td className="py-3 font-medium text-slate-900">
-                          <div>{v.party_name}</div>
-                          {partyCredit > 0 && (
-                            <div className="text-[11px] font-medium text-sky-600">
-                              Credit/Advance available: {formatMoney(partyCredit)}
-                            </div>
-                          )}
+                          {v.party_name}
                         </td>
                         <td className="py-3 text-slate-600">
                           {v.reference_invoice_no || "On Account"}
@@ -1158,7 +1166,11 @@ export default function PaymentsPage() {
                         <td className="py-3 text-slate-600">{v.method}</td>
                         <td
                           className={`py-3 font-semibold ${
-                            isReceipt ? "text-emerald-700" : "text-rose-700"
+                            isCreditVoucher
+                              ? "text-purple-700"
+                              : isReceipt
+                              ? "text-emerald-700"
+                              : "text-rose-700"
                           }`}
                         >
                           {isReceipt ? "+" : "-"}
@@ -1253,35 +1265,23 @@ export default function PaymentsPage() {
                     )
                   )}
                 </select>
-                {paymentType === "receipt" && activeCustomerCredit.total > 0 && (
-                  <p className="mt-1.5 text-xs font-medium text-sky-700">
-                    Available On-Account Advance for this customer:{" "}
-                    <strong>{formatMoney(activeCustomerCredit.total)}</strong>
-                    {activeCustomerCredit.creditNote > 0 &&
-                      activeCustomerCredit.advance === 0 && (
-                        <span className="text-purple-700 font-normal">
+                {paymentType === "receipt" &&
+                  (activeCustomerCredit.creditNote > 0 ||
+                    activeCustomerCredit.advance > 0) && (
+                    <p className="mt-1.5 text-xs font-medium text-purple-700">
+                      Remaining Credit Note Balance:{" "}
+                      <strong>
+                        {formatMoney(activeCustomerCredit.creditNote)}
+                      </strong>
+                      {activeCustomerCredit.advance > 0 && (
+                        <span className="text-sky-700">
                           {" "}
-                          (from Credit Note)
+                          • On-Account Advance:{" "}
+                          <strong>
+                            {formatMoney(activeCustomerCredit.advance)}
+                          </strong>
                         </span>
                       )}
-                  </p>
-                )}
-                {paymentType === "receipt" &&
-                  activeCustomerCredit.total === 0 &&
-                  (activeCustomerCredit.creditNotesOnFile > 0 ||
-                    activeCustomerCredit.returnsOnFile > 0) && (
-                    <p className="mt-1.5 text-xs font-medium text-purple-700">
-                      Credit Notes on file:{" "}
-                      <strong>
-                        {formatMoney(activeCustomerCredit.creditNotesOnFile)}
-                      </strong>{" "}
-                      • Sales Returns on file:{" "}
-                      <strong>
-                        {formatMoney(activeCustomerCredit.returnsOnFile)}
-                      </strong>{" "}
-                      <span className="font-normal text-slate-500">
-                        (applied to invoice balance)
-                      </span>
                     </p>
                   )}
               </div>
@@ -1318,6 +1318,9 @@ export default function PaymentsPage() {
                   {paymentType === "receipt" ? (
                     <>
                       <option value="invoice">Sales Invoice (Open / Due)</option>
+                      <option value="credit_note">
+                        Apply Credit Note to Invoice
+                      </option>
                       <option value="purchase_order">
                         Purchase Order (PO Payment / Advance)
                       </option>
@@ -1338,7 +1341,8 @@ export default function PaymentsPage() {
                 </select>
               </div>
 
-              {allocationType === "invoice" && (
+              {(allocationType === "invoice" ||
+                allocationType === "credit_note") && (
                 <div className="sm:col-span-2 space-y-1.5">
                   <label className="block text-xs font-medium text-slate-600">
                     {paymentType === "receipt"
@@ -1419,7 +1423,7 @@ export default function PaymentsPage() {
                   </label>
                   {paymentType === "receipt" &&
                     activeSelectedSale &&
-                    activeCustomerCredit.total > 0 && (
+                    activeCustomerCredit.creditNote > 0 && (
                       <button
                         type="button"
                         onClick={() => {
@@ -1429,12 +1433,15 @@ export default function PaymentsPage() {
                               Number(activeSelectedSale.paid_amount)
                           );
                           setAmount(
-                            Math.min(due, activeCustomerCredit.total).toFixed(2)
+                            Math.min(
+                              due,
+                              activeCustomerCredit.creditNote
+                            ).toFixed(2)
                           );
                         }}
-                        className="text-[11px] font-semibold text-sky-700 hover:underline cursor-pointer"
+                        className="text-[11px] font-semibold text-purple-700 hover:underline cursor-pointer"
                       >
-                        Fill from Advance
+                        Fill from Credit Note
                       </button>
                     )}
                 </div>
@@ -1456,13 +1463,15 @@ export default function PaymentsPage() {
                 </label>
                 <select
                   value={method}
+                  disabled={allocationType === "credit_note"}
                   onChange={(e) => setMethod(e.target.value)}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white focus:border-emerald-500 focus:outline-none"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm bg-white disabled:bg-slate-100 focus:border-emerald-500 focus:outline-none"
                 >
                   <option value="Cash">Cash</option>
                   <option value="Bank Transfer">Bank Transfer</option>
                   <option value="Cheque">Cheque</option>
                   <option value="Card">Card</option>
+                  <option value="Credit Note">Credit Note</option>
                 </select>
               </div>
 
@@ -1473,7 +1482,7 @@ export default function PaymentsPage() {
                 <input
                   value={notes}
                   onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Reference number, cheque #, or note"
+                  placeholder="Credit note #, reference number, or note"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
                 />
               </div>

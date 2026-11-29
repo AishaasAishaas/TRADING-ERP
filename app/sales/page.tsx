@@ -56,6 +56,8 @@ interface SalesWorkflowDoc {
   is_api_invoice?: boolean;
   advance_applied?: number;
   credit_applied?: number;
+  credit_used?: number;
+  credit_remaining?: number;
 }
 
 interface CustomerOption {
@@ -82,6 +84,8 @@ interface LocalReceiptVoucher {
   party_name?: string;
   reference_invoice_no?: string | null;
   amount?: number;
+  method?: string;
+  notes?: string | null;
 }
 
 const WORKFLOW_DOCS_STORAGE_KEY = "sales_workflow_docs_v1";
@@ -150,6 +154,14 @@ function isOnAccountReceipt(v: LocalReceiptVoucher): boolean {
     .trim()
     .toLowerCase();
   return !ref || ref === "on account";
+}
+
+function isCreditNoteVoucher(v: LocalReceiptVoucher): boolean {
+  if (v.payment_type !== "receipt") return false;
+  if (v.allocation_type === "credit_note") return true;
+  const methodText = String(v.method || "").toLowerCase();
+  const notesText = String(v.notes || "").toLowerCase();
+  return methodText.includes("credit note") || notesText.startsWith("credit note");
 }
 
 function getCustomerLedgerKey(
@@ -444,6 +456,9 @@ export default function SalesPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
+  // Print / PDF Document Modal State
+  const [printingDoc, setPrintingDoc] = useState<SalesWorkflowDoc | null>(null);
+
   // Create / Convert Document Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [docStage, setDocStage] = useState<WorkflowStage>("invoice");
@@ -549,21 +564,15 @@ export default function SalesPage() {
     );
 
     const receiptSumByInvoice = new Map<string, number>();
+    const creditVoucherSumByInvoice = new Map<string, number>();
     const receiptSumByOrder = new Map<string, number>();
-    const advancePoolByCustomer = new Map<string, number>();
+    let totalCreditVoucherUsed = 0;
 
     for (const v of receiptVouchers) {
       const amt = Number(v.amount) || 0;
       if (amt <= 0) continue;
 
       if (isOnAccountReceipt(v)) {
-        const custKey = normalizeCustomerKey(v.party_id, v.party_name);
-        if (custKey) {
-          advancePoolByCustomer.set(
-            custKey,
-            (advancePoolByCustomer.get(custKey) || 0) + amt
-          );
-        }
         continue;
       }
 
@@ -571,6 +580,14 @@ export default function SalesPage() {
         .trim()
         .toUpperCase();
       if (!rawRef) continue;
+
+      if (isCreditNoteVoucher(v)) {
+        totalCreditVoucherUsed += amt;
+        creditVoucherSumByInvoice.set(
+          rawRef,
+          (creditVoucherSumByInvoice.get(rawRef) || 0) + amt
+        );
+      }
 
       if (rawRef.startsWith("PO ")) {
         const poKey = rawRef.replace(/^PO\s+/, "").trim();
@@ -590,160 +607,56 @@ export default function SalesPage() {
       }
     }
 
-    const creditByInvoice = new Map<string, number>();
-    const unlinkedCreditByCustomer = new Map<string, number>();
-
-    for (const doc of rawDocs) {
-      if (doc.doc_type !== "credit_note") continue;
-      const cnAmt = Number(doc.total_amount) || 0;
-      if (cnAmt <= 0) continue;
-
-      const targetInv = String(doc.invoice_no || "")
-        .trim()
-        .toUpperCase();
-      if (targetInv) {
-        creditByInvoice.set(
-          targetInv,
-          (creditByInvoice.get(targetInv) || 0) + cnAmt
+    const reconciled = rawDocs.map((doc) => {
+      if (doc.doc_type === "invoice") {
+        const invKey = String(doc.doc_no || "").trim().toUpperCase();
+        const poKey = String(doc.order_no || "").trim().toUpperCase();
+        const invoiceVoucherPaid = receiptSumByInvoice.get(invKey) || 0;
+        const poVoucherPaid = poKey ? receiptSumByOrder.get(poKey) || 0 : 0;
+        const appliedFromCredit = creditVoucherSumByInvoice.get(invKey) || 0;
+        const totalAmt = Number(doc.total_amount) || 0;
+        const settled = Math.min(
+          totalAmt,
+          Math.max(Number(doc.paid_amount) || 0, invoiceVoucherPaid + poVoucherPaid)
         );
-      } else {
-        const custKey = normalizeCustomerKey(doc.customer_id, doc.customer_name);
-        if (custKey) {
-          unlinkedCreditByCustomer.set(
-            custKey,
-            (unlinkedCreditByCustomer.get(custKey) || 0) + cnAmt
-          );
-        }
+        const effectiveStatus =
+          settled >= totalAmt - 0.001 && totalAmt > 0
+            ? "Paid"
+            : settled > 0
+            ? "Partial"
+            : "Unpaid";
+
+        return {
+          ...doc,
+          paid_amount: settled,
+          advance_applied: 0,
+          credit_applied: appliedFromCredit,
+          status: effectiveStatus,
+        };
       }
-    }
 
-    const afterDirectDocs = rawDocs.map((doc) => {
-      if (doc.doc_type !== "invoice") return doc;
-      const invKey = String(doc.doc_no || "").trim().toUpperCase();
-      const poKey = String(doc.order_no || "").trim().toUpperCase();
+      if (doc.doc_type === "credit_note") {
+        const cnTotal = Number(doc.total_amount) || 0;
+        const usedAmt = Math.min(cnTotal, totalCreditVoucherUsed);
+        totalCreditVoucherUsed = Math.max(0, totalCreditVoucherUsed - usedAmt);
+        const remAmt = Math.max(0, cnTotal - usedAmt);
+        const nextStatus =
+          usedAmt >= cnTotal - 0.001 && cnTotal > 0
+            ? "Credit Used"
+            : usedAmt > 0.001
+            ? "Partially Used"
+            : "Credited";
 
-      const invoiceVoucherPaid = receiptSumByInvoice.get(invKey) || 0;
-      const poVoucherPaid = poKey ? receiptSumByOrder.get(poKey) || 0 : 0;
-      const currentPaid = Number(doc.paid_amount) || 0;
-      const totalAmt = Number(doc.total_amount) || 0;
+        return {
+          ...doc,
+          credit_used: usedAmt,
+          credit_remaining: remAmt,
+          status: nextStatus,
+        };
+      }
 
-      const directPaid = Math.min(
-        totalAmt,
-        Math.max(currentPaid, invoiceVoucherPaid + poVoucherPaid)
-      );
-
-      return {
-        ...doc,
-        paid_amount: directPaid,
-        advance_applied: 0,
-        credit_applied: 0,
-      };
+      return doc;
     });
-
-    const invoiceIndices = afterDirectDocs
-      .map((doc, idx) => ({ doc, idx }))
-      .filter(({ doc }) => doc.doc_type === "invoice")
-      .sort((a, b) => {
-        const dateCmp = String(a.doc.doc_date || "").localeCompare(
-          String(b.doc.doc_date || "")
-        );
-        if (dateCmp !== 0) return dateCmp;
-        return String(a.doc.doc_no || "").localeCompare(
-          String(b.doc.doc_no || "")
-        );
-      });
-
-    const reconciled = [...afterDirectDocs];
-
-    for (const { idx } of invoiceIndices) {
-      const doc = reconciled[idx];
-      const totalAmt = Number(doc.total_amount) || 0;
-      const alreadyPaid = Number(doc.paid_amount) || 0;
-      const invKey = String(doc.doc_no || "").trim().toUpperCase();
-
-      const resolvedName =
-        doc.customer_id && customerNameById.has(Number(doc.customer_id))
-          ? customerNameById.get(Number(doc.customer_id))
-          : doc.customer_name;
-      const custKey = normalizeCustomerKey(doc.customer_id, resolvedName);
-
-      const directCredit = creditByInvoice.get(invKey) || 0;
-      const spilloverCredit = custKey
-        ? unlinkedCreditByCustomer.get(custKey) || 0
-        : 0;
-
-      const availableCredit = directCredit + spilloverCredit;
-      let appliedFromCredit = 0;
-
-      const remainingAfterCash = Math.max(0, totalAmt - alreadyPaid);
-      if (remainingAfterCash > 0.001 && availableCredit > 0.001) {
-        appliedFromCredit = Math.min(remainingAfterCash, availableCredit);
-
-        const usedFromDirect = Math.min(appliedFromCredit, directCredit);
-        if (usedFromDirect > 0) {
-          creditByInvoice.set(
-            invKey,
-            Math.max(0, directCredit - usedFromDirect)
-          );
-        }
-
-        const usedFromSpillover = Math.max(0, appliedFromCredit - usedFromDirect);
-        if (usedFromSpillover > 0 && custKey) {
-          unlinkedCreditByCustomer.set(
-            custKey,
-            Math.max(0, spilloverCredit - usedFromSpillover)
-          );
-        }
-      }
-
-      const remainingDirectCredit = creditByInvoice.get(invKey) || 0;
-      if (remainingDirectCredit > 0.001 && custKey) {
-        unlinkedCreditByCustomer.set(
-          custKey,
-          (unlinkedCreditByCustomer.get(custKey) || 0) + remainingDirectCredit
-        );
-        creditByInvoice.set(invKey, 0);
-      }
-
-      const remainingAfterCredit = Math.max(
-        0,
-        totalAmt - alreadyPaid - appliedFromCredit
-      );
-      let appliedFromAdvance = 0;
-
-      if (remainingAfterCredit > 0.001 && custKey) {
-        const availableAdvance = advancePoolByCustomer.get(custKey) || 0;
-        if (availableAdvance > 0.001) {
-          appliedFromAdvance = Math.min(remainingAfterCredit, availableAdvance);
-          advancePoolByCustomer.set(
-            custKey,
-            Math.max(0, availableAdvance - appliedFromAdvance)
-          );
-        }
-      }
-
-      const effectiveSettled = Math.min(
-        totalAmt,
-        alreadyPaid + appliedFromCredit + appliedFromAdvance
-      );
-
-      const effectiveStatus =
-        effectiveSettled >= totalAmt - 0.001 && totalAmt > 0
-          ? "Paid"
-          : effectiveSettled > 0
-          ? "Partial"
-          : doc.status === "Paid" || doc.status === "Partial"
-          ? "Unpaid"
-          : doc.status;
-
-      reconciled[idx] = {
-        ...doc,
-        paid_amount: effectiveSettled,
-        advance_applied: appliedFromAdvance,
-        credit_applied: appliedFromCredit,
-        status: effectiveStatus,
-      };
-    }
 
     return reconciled;
   }
@@ -797,6 +710,10 @@ export default function SalesPage() {
           return matchedLocal
             ? {
                 ...inv,
+                items:
+                  inv.items && inv.items.length > 0
+                    ? inv.items
+                    : matchedLocal.items || [],
                 quotation_id: matchedLocal.quotation_id ?? inv.quotation_id,
                 quotation_no: matchedLocal.quotation_no ?? inv.quotation_no,
                 order_id: matchedLocal.order_id ?? inv.order_id,
@@ -1244,11 +1161,11 @@ export default function SalesPage() {
           );
         } else if (docStage === "credit_note") {
           setMessage(
-            `Credit Note ${normalizedDocNo} issued. Invoice balance and customer credit are updated automatically.`
+            `Credit Note ${normalizedDocNo} issued. Apply it to an open invoice in Payments & Receipts.`
           );
         } else {
           setMessage(
-            `Sales Invoice ${normalizedDocNo} created. Any available customer On-Account advance is applied automatically.`
+            `Sales Invoice ${normalizedDocNo} created. Record receipts or credit-note adjustments in Payments & Receipts.`
           );
         }
 
@@ -1291,6 +1208,10 @@ export default function SalesPage() {
         setDocs((prev) =>
           prev.filter((d) => String(d.id) !== String(targetDoc.id))
         );
+
+        if (printingDoc && String(printingDoc.id) === String(targetDoc.id)) {
+          setPrintingDoc(null);
+        }
 
         setMessage(
           `${STAGE_META[targetDoc.doc_type].shortLabel} ${targetDoc.doc_no} deleted.`
@@ -1354,17 +1275,22 @@ export default function SalesPage() {
   const primaryActionBtnClass =
     "rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer";
 
+  const printingBalance =
+    printingDoc && printingDoc.doc_type === "invoice"
+      ? Number(printingDoc.total_amount) - Number(printingDoc.paid_amount)
+      : null;
+
   return (
     <div className="max-w-7xl mx-auto space-y-6">
-      <div>
+      <div className="print:hidden">
         <h2 className="text-2xl font-bold text-slate-900">Sales & Invoices</h2>
         <p className="text-sm text-slate-500">
-          Start with Sales Quotation → Purchase Order → Delivery Note → Sales Invoice, or create a direct Sales Invoice (On-Account advances apply automatically)
+          Start with Sales Quotation → Purchase Order → Delivery Note → Sales Invoice, or create a direct Sales Invoice and apply receipts or credit notes in Payments & Receipts
         </p>
       </div>
 
       {message && (
-        <div className="rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-800 shadow-2xs flex items-center justify-between">
+        <div className="print:hidden rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-800 shadow-2xs flex items-center justify-between">
           <span>{message}</span>
           <button
             type="button"
@@ -1376,7 +1302,7 @@ export default function SalesPage() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="print:hidden grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs">
           <p className="text-xs font-medium uppercase text-slate-400">
             Total Sales
@@ -1405,7 +1331,7 @@ export default function SalesPage() {
         </div>
       </div>
 
-      <div className="space-y-4">
+      <div className="print:hidden space-y-4">
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
@@ -1537,6 +1463,7 @@ export default function SalesPage() {
                 <tbody className="divide-y divide-slate-100">
                   {filteredDocs.map((d) => {
                     const isInvoice = d.doc_type === "invoice";
+                    const isCreditNote = d.doc_type === "credit_note";
                     const balance = isInvoice
                       ? Number(d.total_amount) - Number(d.paid_amount)
                       : 0;
@@ -1605,12 +1532,6 @@ export default function SalesPage() {
                           {isInvoice ? (
                             <div>
                               <div>{formatMinusMoney(d.paid_amount)}</div>
-                              {(d.advance_applied || 0) > 0 && (
-                                <div className="text-[11px] font-normal text-sky-600">
-                                  Incl. {formatMoney(d.advance_applied || 0)}{" "}
-                                  advance
-                                </div>
-                              )}
                               {(d.credit_applied || 0) > 0 && (
                                 <div className="text-[11px] font-normal text-purple-600">
                                   Incl. {formatMoney(d.credit_applied || 0)}{" "}
@@ -1628,10 +1549,14 @@ export default function SalesPage() {
                         <td className="py-3">
                           <span
                             className={`inline-flex rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                              d.status === "Paid" ||
-                              d.status === "Delivered" ||
-                              d.status.startsWith("Returned") ||
-                              d.status === "Credited"
+                              d.status === "Credit Used"
+                                ? "bg-purple-50 text-purple-700"
+                                : d.status === "Partially Used"
+                                ? "bg-amber-50 text-amber-700"
+                                : d.status === "Paid" ||
+                                  d.status === "Delivered" ||
+                                  d.status.startsWith("Returned") ||
+                                  d.status === "Credited"
                                 ? "bg-emerald-50 text-emerald-700"
                                 : d.status === "Partial" ||
                                   d.status === "Confirmed" ||
@@ -1646,6 +1571,12 @@ export default function SalesPage() {
                           >
                             {d.status}
                           </span>
+                          {isCreditNote && (
+                            <div className="text-[11px] text-slate-500 mt-1">
+                              Used: {formatMoney(d.credit_used || 0)} • Left:{" "}
+                              {formatMoney(d.credit_remaining || 0)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 text-right space-x-2.5 whitespace-nowrap">
                           {showPostToPo && (
@@ -1680,6 +1611,13 @@ export default function SalesPage() {
                           )}
                           <button
                             type="button"
+                            onClick={() => setPrintingDoc(d)}
+                            className="text-xs font-semibold text-slate-700 hover:text-emerald-700 hover:underline cursor-pointer"
+                          >
+                            Print / PDF
+                          </button>
+                          <button
+                            type="button"
                             disabled={isPending}
                             onClick={() => handleDeleteDoc(d)}
                             className="text-xs font-medium text-rose-600 hover:underline disabled:opacity-50 cursor-pointer"
@@ -1697,8 +1635,182 @@ export default function SalesPage() {
         </div>
       </div>
 
+      {/* Print / Save as PDF Document Modal */}
+      {printingDoc && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto print:static print:bg-white print:p-0 print:block">
+          <div className="w-full max-w-3xl rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-2xl my-4 space-y-6 print:max-w-none print:rounded-none print:border-0 print:p-0 print:shadow-none print:my-0">
+            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+                  {settings.company_name || "TradeFlow ERP"}
+                </p>
+                <h3 className="text-2xl font-bold text-slate-900 mt-1">
+                  {STAGE_META[printingDoc.doc_type].label} — {printingDoc.doc_no}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Date: {printingDoc.doc_date} • Status: {printingDoc.status}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrintingDoc(null)}
+                className="print:hidden text-sm font-medium text-slate-400 hover:text-slate-700 cursor-pointer px-2 py-1"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm">
+              <div>
+                <p className="text-xs font-semibold uppercase text-slate-400">
+                  Customer
+                </p>
+                <p className="font-semibold text-slate-900 mt-0.5">
+                  {printingDoc.customer_name}
+                </p>
+              </div>
+              <div>
+                <p className="text-xs font-semibold uppercase text-slate-400">
+                  Linked References
+                </p>
+                <p className="text-slate-700 mt-0.5">
+                  {[
+                    printingDoc.quotation_no
+                      ? `QTN: ${printingDoc.quotation_no}`
+                      : null,
+                    printingDoc.order_no ? `PO: ${printingDoc.order_no}` : null,
+                    printingDoc.delivery_note_no
+                      ? `DN: ${printingDoc.delivery_note_no}`
+                      : null,
+                    printingDoc.invoice_no
+                      ? `INV: ${printingDoc.invoice_no}`
+                      : null,
+                    printingDoc.return_no
+                      ? `SR: ${printingDoc.return_no}`
+                      : null,
+                    printingDoc.credit_note_no
+                      ? `CN: ${printingDoc.credit_note_no}`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" • ") || "Direct Document"}
+                </p>
+              </div>
+            </div>
+
+            {printingDoc.items && printingDoc.items.length > 0 ? (
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
+                      <th className="py-2.5 px-3.5 font-semibold">Item</th>
+                      <th className="py-2.5 px-3.5 font-semibold text-right">
+                        Qty
+                      </th>
+                      <th className="py-2.5 px-3.5 font-semibold text-right">
+                        Unit Price
+                      </th>
+                      <th className="py-2.5 px-3.5 font-semibold text-right">
+                        Line Total
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {printingDoc.items.map((it, i) => (
+                      <tr key={i}>
+                        <td className="py-2.5 px-3.5 text-slate-900 font-medium">
+                          {it.sku ? `${it.sku} — ` : ""}
+                          {it.name}
+                        </td>
+                        <td className="py-2.5 px-3.5 text-right text-slate-700">
+                          {it.qty} {it.unit || ""}
+                        </td>
+                        <td className="py-2.5 px-3.5 text-right text-slate-700">
+                          {formatMoney(it.unit_price)}
+                        </td>
+                        <td className="py-2.5 px-3.5 text-right font-semibold text-slate-900">
+                          {formatMoney(it.line_total)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 text-xs text-slate-500">
+                Line items were not stored on this summary record ({printingDoc.item_count || 1}{" "}
+                item(s)); document totals and status are shown below.
+              </div>
+            )}
+
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pt-2">
+              <div className="text-xs text-slate-500 max-w-md">
+                {printingDoc.notes ? (
+                  <p>
+                    <strong className="text-slate-700">Notes:</strong>{" "}
+                    {printingDoc.notes}
+                  </p>
+                ) : (
+                  <p>Thank you for your business.</p>
+                )}
+              </div>
+
+              <div className="w-full sm:w-72 rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-sm">
+                <div className="flex justify-between">
+                  <span className="text-slate-600">Total Amount</span>
+                  <span className="font-bold text-slate-900">
+                    {formatMoney(printingDoc.total_amount)}
+                  </span>
+                </div>
+                {printingDoc.doc_type === "invoice" && (
+                  <>
+                    <div className="flex justify-between text-emerald-700">
+                      <span>Paid / Applied</span>
+                      <span className="font-semibold">
+                        {formatMoney(printingDoc.paid_amount)}
+                      </span>
+                    </div>
+                    <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-rose-600">
+                      <span>Balance Due</span>
+                      <span>{formatMoney(printingBalance || 0)}</span>
+                    </div>
+                  </>
+                )}
+                {printingDoc.doc_type === "credit_note" && (
+                  <div className="flex justify-between border-t border-slate-200 pt-2 text-xs text-slate-600">
+                    <span>
+                      Used: {formatMoney(printingDoc.credit_used || 0)}
+                    </span>
+                    <span className="font-semibold text-purple-700">
+                      Left: {formatMoney(printingDoc.credit_remaining || 0)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="print:hidden flex justify-end gap-3 pt-4 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setPrintingDoc(null)}
+                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 transition cursor-pointer"
+              >
+                Print / Save PDF
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {isModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-6 overflow-y-auto">
+        <div className="print:hidden fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-3 sm:p-6 overflow-y-auto">
           <div className="w-full max-w-6xl min-h-[85vh] rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-2xl my-4 max-h-[94vh] overflow-y-auto flex flex-col justify-between">
             <form
               onSubmit={handleSaveDocument}
@@ -2030,7 +2142,7 @@ export default function SalesPage() {
                       </span>
                     </div>
                     <div className="flex justify-between text-xs text-slate-500 pt-1.5 border-t border-slate-200">
-                      <span>Payment Recording:</span>
+                      <span>Payment / Credit Adjustment:</span>
                       <span>
                         Record in <strong>Payments & Receipts</strong>
                       </span>

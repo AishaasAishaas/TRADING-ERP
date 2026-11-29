@@ -35,6 +35,8 @@ interface ReceiptVoucherItem {
   voucher_no?: string;
   payment_date?: string;
   amount?: number;
+  method?: string;
+  notes?: string | null;
 }
 
 interface CustomerAccountSummary {
@@ -62,6 +64,14 @@ function isOnAccountReceipt(v: ReceiptVoucherItem): boolean {
     .trim()
     .toLowerCase();
   return !ref || ref === "on account";
+}
+
+function isCreditNoteVoucher(v: ReceiptVoucherItem): boolean {
+  if (v.payment_type !== "receipt") return false;
+  if (v.allocation_type === "credit_note") return true;
+  const methodText = String(v.method || "").toLowerCase();
+  const notesText = String(v.notes || "").toLowerCase();
+  return methodText.includes("credit note") || notesText.startsWith("credit note");
 }
 
 function readLocalWorkflowDocs(): WorkflowDocItem[] {
@@ -116,16 +126,51 @@ export default function CustomersPage() {
   async function fetchCustomers() {
     setLoading(true);
     try {
-      setWorkflowDocs(readLocalWorkflowDocs());
-      setVouchers(readLocalVouchers());
+      const localDocs = readLocalWorkflowDocs();
+      const localVouchers = readLocalVouchers();
+      setVouchers(localVouchers);
 
-      const res = await fetch("/api/customers", { cache: "no-store" });
-      if (res.ok) {
-        const data = await res.json();
+      const [custRes, salesRes] = await Promise.all([
+        fetch("/api/customers", { cache: "no-store" }),
+        fetch("/api/sales", { cache: "no-store" }).catch(() => null),
+      ]);
+
+      const mergedDocs = [...localDocs];
+      if (salesRes && salesRes.ok) {
+        const salesData = await salesRes.json();
+        const apiSales: WorkflowDocItem[] = (salesData.sales || []).map(
+          (s: any) => ({
+            doc_type: "invoice",
+            doc_no: String(s.invoice_no || "").trim().toUpperCase(),
+            doc_date: s.sale_date,
+            customer_id: s.customer_id ?? null,
+            customer_name: s.customer_name || "Walk-in Customer",
+            total_amount: Number(s.total_amount) || 0,
+            paid_amount: Number(s.paid_amount) || 0,
+            status: s.status || "Unpaid",
+          })
+        );
+        const existingInvNos = new Set(
+          mergedDocs
+            .filter((d) => d.doc_type === "invoice")
+            .map((d) => String(d.doc_no || "").trim().toUpperCase())
+        );
+        for (const inv of apiSales) {
+          if (inv.doc_no && !existingInvNos.has(inv.doc_no)) {
+            mergedDocs.push(inv);
+          }
+        }
+      }
+      setWorkflowDocs(mergedDocs);
+
+      if (custRes.ok) {
+        const data = await custRes.json();
         setCustomers(Array.isArray(data) ? data : data.customers || []);
       }
     } catch (err) {
       console.error("Failed to fetch customers:", err);
+      setWorkflowDocs(readLocalWorkflowDocs());
+      setVouchers(readLocalVouchers());
     } finally {
       setLoading(false);
     }
@@ -140,7 +185,8 @@ export default function CustomersPage() {
 
     const customerIdByNormName = new Map<string, number>();
     for (const c of customers) {
-      map.set(Number(c.id), {
+      const cid = Number(c.id);
+      map.set(cid, {
         dueBalance: 0,
         availableCredit: 0,
         creditNotesTotal: 0,
@@ -148,124 +194,63 @@ export default function CustomersPage() {
         advancesTotal: 0,
       });
       const norm = normalizePartyName(c.name);
-      if (norm) customerIdByNormName.set(norm, Number(c.id));
+      if (norm) customerIdByNormName.set(norm, cid);
     }
 
     function resolveCustId(
       custId: number | null | undefined,
       custName: string | null | undefined
     ): number | null {
-      if (custId && map.has(Number(custId))) return Number(custId);
       const norm = normalizePartyName(custName);
       if (norm && customerIdByNormName.has(norm)) {
         return customerIdByNormName.get(norm)!;
       }
+      if (custId && map.has(Number(custId))) {
+        return Number(custId);
+      }
       return null;
     }
 
-    const receiptByInvoice = new Map<string, number>();
+    const cnIssuedByCustId = new Map<number, number>();
+    const cnUsedByCustId = new Map<number, number>();
+    const advanceByCustId = new Map<number, number>();
+
+    for (const d of workflowDocs) {
+      const cid = resolveCustId(d.customer_id, d.customer_name);
+      if (cid === null) continue;
+      const amt = Number(d.total_amount) || 0;
+      if (d.doc_type === "credit_note") {
+        map.get(cid)!.creditNotesTotal += amt;
+        cnIssuedByCustId.set(cid, (cnIssuedByCustId.get(cid) || 0) + amt);
+      } else if (d.doc_type === "sales_return") {
+        map.get(cid)!.returnsTotal += amt;
+      } else if (d.doc_type === "invoice") {
+        const due = Math.max(0, amt - (Number(d.paid_amount) || 0));
+        map.get(cid)!.dueBalance += due;
+      }
+    }
+
     for (const v of vouchers) {
       if (v.payment_type !== "receipt") continue;
+      const cid = resolveCustId(v.party_id, v.party_name);
+      if (cid === null) continue;
       const amt = Number(v.amount) || 0;
       if (amt <= 0) continue;
 
-      if (isOnAccountReceipt(v)) {
-        const cid = resolveCustId(v.party_id, v.party_name);
-        if (cid !== null) {
-          const entry = map.get(cid)!;
-          entry.advancesTotal += amt;
-        }
-      } else {
-        const refKey = String(v.reference_invoice_no || "")
-          .trim()
-          .toUpperCase();
-        if (refKey) {
-          receiptByInvoice.set(
-            refKey,
-            (receiptByInvoice.get(refKey) || 0) + amt
-          );
-        }
+      if (isCreditNoteVoucher(v)) {
+        cnUsedByCustId.set(cid, (cnUsedByCustId.get(cid) || 0) + amt);
+      } else if (isOnAccountReceipt(v)) {
+        map.get(cid)!.advancesTotal += amt;
+        advanceByCustId.set(cid, (advanceByCustId.get(cid) || 0) + amt);
       }
-    }
-
-    const creditByInvoice = new Map<string, number>();
-    for (const d of workflowDocs) {
-      const cid = resolveCustId(d.customer_id, d.customer_name);
-      const amt = Number(d.total_amount) || 0;
-
-      if (d.doc_type === "sales_return" && cid !== null) {
-        map.get(cid)!.returnsTotal += amt;
-      }
-
-      if (d.doc_type === "credit_note") {
-        if (cid !== null) {
-          map.get(cid)!.creditNotesTotal += amt;
-        }
-        const invKey = String(d.invoice_no || "")
-          .trim()
-          .toUpperCase();
-        if (invKey) {
-          creditByInvoice.set(
-            invKey,
-            (creditByInvoice.get(invKey) || 0) + amt
-          );
-        } else if (cid !== null) {
-          map.get(cid)!.availableCredit += amt;
-        }
-      }
-    }
-
-    for (const d of workflowDocs) {
-      if (d.doc_type !== "invoice") continue;
-      const cid = resolveCustId(d.customer_id, d.customer_name);
-      if (cid === null) continue;
-
-      const invKey = String(d.doc_no || "")
-        .trim()
-        .toUpperCase();
-      const totalAmt = Number(d.total_amount) || 0;
-      const paidAmt = Math.max(
-        Number(d.paid_amount) || 0,
-        receiptByInvoice.get(invKey) || 0
-      );
-      const cnAmt = creditByInvoice.get(invKey) || 0;
-
-      const remainingAfterCash = Math.max(0, totalAmt - paidAmt);
-      const usedCreditOnThisInvoice = Math.min(remainingAfterCash, cnAmt);
-      const unusedCreditFromThisInvoice = Math.max(
-        0,
-        cnAmt - usedCreditOnThisInvoice
-      );
-
-      const finalDue = Math.max(
-        0,
-        remainingAfterCash - usedCreditOnThisInvoice
-      );
-      const entry = map.get(cid)!;
-      entry.dueBalance += finalDue;
-      entry.availableCredit += unusedCreditFromThisInvoice;
     }
 
     for (const [cid, entry] of map.entries()) {
-      const custInvoices = workflowDocs.filter(
-        (d) =>
-          d.doc_type === "invoice" &&
-          resolveCustId(d.customer_id, d.customer_name) === cid
-      );
-      const totalInvoiceAmt = custInvoices.reduce(
-        (s, d) => s + (Number(d.total_amount) || 0),
-        0
-      );
-      const totalInvoicePaid = custInvoices.reduce(
-        (s, d) => s + (Number(d.paid_amount) || 0),
-        0
-      );
-      const unappliedInvoiceGap = Math.max(0, totalInvoiceAmt - totalInvoicePaid);
-      const remainingAdvance = Math.max(
-        0,
-        entry.advancesTotal - unappliedInvoiceGap
-      );
-      entry.availableCredit += remainingAdvance;
+      const issued = cnIssuedByCustId.get(cid) || 0;
+      const used = cnUsedByCustId.get(cid) || 0;
+      const remainingCn = Math.max(0, issued - used);
+      const adv = advanceByCustId.get(cid) || 0;
+      entry.availableCredit = remainingCn + adv;
     }
 
     return map;
