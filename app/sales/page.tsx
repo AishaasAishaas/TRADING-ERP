@@ -11,6 +11,7 @@ type WorkflowStage =
   | "sales_return"
   | "credit_note";
 type ActiveTab = "all" | WorkflowStage;
+type TaxMode = "with_tax" | "without_tax" | "optional";
 
 interface SaleLineItemForm {
   product_id: string;
@@ -35,6 +36,11 @@ interface SalesWorkflowDoc {
   doc_date: string;
   customer_id: number | null;
   customer_name: string;
+  subtotal_amount?: number;
+  tax_enabled?: boolean;
+  tax_label?: string;
+  tax_rate?: number;
+  tax_amount?: number;
   total_amount: number;
   paid_amount: number;
   status: string;
@@ -88,8 +94,56 @@ interface LocalReceiptVoucher {
   notes?: string | null;
 }
 
+interface ExtraTaxSettings {
+  tax_mode: TaxMode;
+  tax_label: string;
+  default_tax_rate: number;
+}
+
 const WORKFLOW_DOCS_STORAGE_KEY = "sales_workflow_docs_v1";
 const PAYMENT_VOUCHERS_STORAGE_KEY = "payment_vouchers_workflow_v1";
+const LOGO_STORAGE_KEY = "tradeflow_company_logo_v1";
+const EXTRA_SETTINGS_STORAGE_KEY = "tradeflow_extra_settings_v1";
+
+function readStoredLogo(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(LOGO_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function readStoredExtraSettings(): ExtraTaxSettings {
+  if (typeof window === "undefined") {
+    return { tax_mode: "optional", tax_label: "VAT", default_tax_rate: 5 };
+  }
+  try {
+    const raw = window.localStorage.getItem(EXTRA_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return { tax_mode: "optional", tax_label: "VAT", default_tax_rate: 5 };
+    }
+    const parsed = JSON.parse(raw);
+    const mode: TaxMode =
+      parsed.tax_mode === "with_tax" ||
+      parsed.tax_mode === "without_tax" ||
+      parsed.tax_mode === "optional"
+        ? parsed.tax_mode
+        : "optional";
+    const label =
+      typeof parsed.tax_label === "string" && parsed.tax_label.trim()
+        ? parsed.tax_label.trim()
+        : "VAT";
+    const rate =
+      typeof parsed.default_tax_rate === "number" &&
+      !Number.isNaN(parsed.default_tax_rate)
+        ? parsed.default_tax_rate
+        : parseFloat(parsed.default_tax_rate) || 5;
+    return { tax_mode: mode, tax_label: label, default_tax_rate: rate };
+  } catch {
+    return { tax_mode: "optional", tax_label: "VAT", default_tax_rate: 5 };
+  }
+}
 
 const STAGE_META: Record<
   WorkflowStage,
@@ -446,6 +500,15 @@ function SearchableProductSelect({
 export default function SalesPage() {
   const { settings, formatMoney } = useAppSettings();
 
+  const [companyLogo, setCompanyLogo] = useState<string>("");
+  const [taxSettings, setTaxSettings] = useState<ExtraTaxSettings>({
+    tax_mode: "optional",
+    tax_label: "VAT",
+    default_tax_rate: 5,
+  });
+  const [applyTax, setApplyTax] = useState<boolean>(false);
+  const [taxRateInput, setTaxRateInput] = useState<string>("5");
+
   const [docs, setDocs] = useState<SalesWorkflowDoc[]>([]);
   const [customers, setCustomers] = useState<CustomerOption[]>([]);
   const [products, setProducts] = useState<ProductOption[]>([]);
@@ -456,8 +519,8 @@ export default function SalesPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
 
-  // Print / PDF Document Modal State
-  const [printingDoc, setPrintingDoc] = useState<SalesWorkflowDoc | null>(null);
+  // Opened Document Modal State
+  const [openedDoc, setOpenedDoc] = useState<SalesWorkflowDoc | null>(null);
 
   // Create / Convert Document Modal State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -476,6 +539,28 @@ export default function SalesPage() {
 
   const itemSearchRefs = useRef<(HTMLInputElement | null)[]>([]);
   const pendingFocusRowIndex = useRef<number | null>(null);
+
+  function syncLogoAndTaxFromStorage() {
+    const logo = readStoredLogo();
+    const extra = readStoredExtraSettings();
+    setCompanyLogo(logo);
+    setTaxSettings(extra);
+  }
+
+  useEffect(() => {
+    syncLogoAndTaxFromStorage();
+    function handleStorageChange(e: StorageEvent) {
+      if (
+        e.key === LOGO_STORAGE_KEY ||
+        e.key === EXTRA_SETTINGS_STORAGE_KEY ||
+        e.key === null
+      ) {
+        syncLogoAndTaxFromStorage();
+      }
+    }
+    window.addEventListener("storage", handleStorageChange);
+    return () => window.removeEventListener("storage", handleStorageChange);
+  }, []);
 
   useEffect(() => {
     if (pendingFocusRowIndex.current !== null) {
@@ -534,10 +619,8 @@ export default function SalesPage() {
     rawDocs: SalesWorkflowDoc[],
     customerList: CustomerOption[] = customers
   ): SalesWorkflowDoc[] {
-    const customerNameById = new Map<number, string>();
     const customerIdByName = new Map<string, number>();
     for (const c of customerList) {
-      customerNameById.set(Number(c.id), c.name);
       customerIdByName.set(c.name.trim().toLowerCase(), Number(c.id));
     }
 
@@ -707,23 +790,40 @@ export default function SalesPage() {
               ld.doc_type === "invoice" &&
               ld.doc_no.toUpperCase() === inv.doc_no.toUpperCase()
           );
-          return matchedLocal
-            ? {
-                ...inv,
-                items:
-                  inv.items && inv.items.length > 0
-                    ? inv.items
-                    : matchedLocal.items || [],
-                quotation_id: matchedLocal.quotation_id ?? inv.quotation_id,
-                quotation_no: matchedLocal.quotation_no ?? inv.quotation_no,
-                order_id: matchedLocal.order_id ?? inv.order_id,
-                order_no: matchedLocal.order_no ?? inv.order_no,
-                delivery_note_id:
-                  matchedLocal.delivery_note_id ?? inv.delivery_note_id,
-                delivery_note_no:
-                  matchedLocal.delivery_note_no ?? inv.delivery_note_no,
-              }
-            : inv;
+          if (!matchedLocal) return inv;
+
+          const matchedSubtotal =
+            matchedLocal.subtotal_amount !== undefined
+              ? Number(matchedLocal.subtotal_amount)
+              : inv.total_amount;
+          const matchedTaxAmount = Number(matchedLocal.tax_amount || 0);
+          const resolvedTotal =
+            matchedLocal.total_amount !== undefined &&
+            Number(matchedLocal.total_amount) > 0
+              ? Number(matchedLocal.total_amount)
+              : matchedSubtotal + matchedTaxAmount;
+
+          return {
+            ...inv,
+            subtotal_amount: matchedSubtotal,
+            tax_enabled: matchedLocal.tax_enabled,
+            tax_label: matchedLocal.tax_label,
+            tax_rate: matchedLocal.tax_rate,
+            tax_amount: matchedTaxAmount,
+            total_amount: resolvedTotal,
+            items:
+              inv.items && inv.items.length > 0
+                ? inv.items
+                : matchedLocal.items || [],
+            quotation_id: matchedLocal.quotation_id ?? inv.quotation_id,
+            quotation_no: matchedLocal.quotation_no ?? inv.quotation_no,
+            order_id: matchedLocal.order_id ?? inv.order_id,
+            order_no: matchedLocal.order_no ?? inv.order_no,
+            delivery_note_id:
+              matchedLocal.delivery_note_id ?? inv.delivery_note_id,
+            delivery_note_no:
+              matchedLocal.delivery_note_no ?? inv.delivery_note_no,
+          };
         });
 
         setDocs(
@@ -756,12 +856,31 @@ export default function SalesPage() {
     stage: WorkflowStage = "invoice",
     fromDoc: SalesWorkflowDoc | null = null
   ) {
+    syncLogoAndTaxFromStorage();
+    const latestExtra = readStoredExtraSettings();
+
     setMessage(null);
     setModalError(null);
     setDocStage(stage);
     setSourceDoc(fromDoc);
     setDocNo(nextDocNumber(stage, docs));
     setRestoreStockOnReturn(true);
+
+    const initialTaxRate =
+      fromDoc?.tax_rate !== undefined
+        ? String(fromDoc.tax_rate)
+        : String(latestExtra.default_tax_rate ?? 5);
+    setTaxRateInput(initialTaxRate);
+
+    if (fromDoc?.tax_enabled !== undefined) {
+      setApplyTax(Boolean(fromDoc.tax_enabled));
+    } else if (latestExtra.tax_mode === "with_tax") {
+      setApplyTax(true);
+    } else if (latestExtra.tax_mode === "without_tax") {
+      setApplyTax(false);
+    } else {
+      setApplyTax(false);
+    }
 
     if (fromDoc) {
       setCustomerId(fromDoc.customer_id ? String(fromDoc.customer_id) : "");
@@ -868,11 +987,28 @@ export default function SalesPage() {
     setItems((prev) => prev.filter((_, i) => i !== index));
   }
 
-  const draftTotal = items.reduce((sum, row) => {
+  const draftSubtotal = items.reduce((sum, row) => {
     const qty = parseInt(row.qty, 10) || 0;
     const price = parseFloat(row.unit_price) || 0;
     return sum + qty * price;
   }, 0);
+
+  const effectiveTaxEnabled =
+    taxSettings.tax_mode === "with_tax"
+      ? true
+      : taxSettings.tax_mode === "without_tax"
+      ? false
+      : applyTax;
+
+  const effectiveTaxRate = effectiveTaxEnabled
+    ? Math.max(0, parseFloat(taxRateInput) || 0)
+    : 0;
+
+  const draftTaxAmount = effectiveTaxEnabled
+    ? (draftSubtotal * effectiveTaxRate) / 100
+    : 0;
+
+  const draftTotal = draftSubtotal + draftTaxAmount;
 
   async function handleSaveDocument(e: React.FormEvent) {
     e.preventDefault();
@@ -915,7 +1051,19 @@ export default function SalesPage() {
       return;
     }
 
-    const totalAmount = cleanItems.reduce((sum, it) => sum + it.line_total, 0);
+    const subtotalAmount = cleanItems.reduce(
+      (sum, it) => sum + it.line_total,
+      0
+    );
+    const docTaxRate = effectiveTaxEnabled
+      ? Math.max(0, parseFloat(taxRateInput) || 0)
+      : 0;
+    const docTaxAmount = effectiveTaxEnabled
+      ? (subtotalAmount * docTaxRate) / 100
+      : 0;
+    const totalAmount = subtotalAmount + docTaxAmount;
+    const activeTaxLabel = taxSettings.tax_label || "VAT";
+
     const chosenCustomer =
       customers.find((c) => String(c.id) === customerId) || null;
     const resolvedCustomerName = chosenCustomer
@@ -1057,6 +1205,11 @@ export default function SalesPage() {
           doc_date: docDate,
           customer_id: customerId ? Number(customerId) : null,
           customer_name: resolvedCustomerName,
+          subtotal_amount: subtotalAmount,
+          tax_enabled: effectiveTaxEnabled,
+          tax_label: activeTaxLabel,
+          tax_rate: docTaxRate,
+          tax_amount: docTaxAmount,
           total_amount: totalAmount,
           paid_amount: docStage === "invoice" ? initialPaid : 0,
           status: computedStatus,
@@ -1098,7 +1251,13 @@ export default function SalesPage() {
         const docsToPersist =
           docStage === "invoice" && savedViaApi
             ? [
-                ...updatedLocalDocs.filter((d) => d.doc_type !== "invoice"),
+                ...updatedLocalDocs.filter(
+                  (d) =>
+                    !(
+                      d.doc_type === "invoice" &&
+                      d.doc_no.toUpperCase() === normalizedDocNo
+                    )
+                ),
                 newDoc,
               ]
             : [newDoc, ...updatedLocalDocs];
@@ -1202,15 +1361,20 @@ export default function SalesPage() {
         }
 
         const remainingLocal = readLocalWorkflowDocs().filter(
-          (d) => String(d.id) !== String(targetDoc.id)
+          (d) =>
+            String(d.id) !== String(targetDoc.id) &&
+            !(
+              d.doc_type === targetDoc.doc_type &&
+              d.doc_no.toUpperCase() === targetDoc.doc_no.toUpperCase()
+            )
         );
         writeLocalWorkflowDocs(remainingLocal);
         setDocs((prev) =>
           prev.filter((d) => String(d.id) !== String(targetDoc.id))
         );
 
-        if (printingDoc && String(printingDoc.id) === String(targetDoc.id)) {
-          setPrintingDoc(null);
+        if (openedDoc && String(openedDoc.id) === String(targetDoc.id)) {
+          setOpenedDoc(null);
         }
 
         setMessage(
@@ -1224,6 +1388,10 @@ export default function SalesPage() {
         );
       }
     });
+  }
+
+  function handleDownloadDocJsonOrPdf(_docToExport: SalesWorkflowDoc) {
+    window.print();
   }
 
   const activeQuotations = docs.filter(
@@ -1275,13 +1443,55 @@ export default function SalesPage() {
   const primaryActionBtnClass =
     "rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition cursor-pointer";
 
-  const printingBalance =
-    printingDoc && printingDoc.doc_type === "invoice"
-      ? Number(printingDoc.total_amount) - Number(printingDoc.paid_amount)
+  const openedSubtotal = openedDoc
+    ? openedDoc.subtotal_amount !== undefined
+      ? Number(openedDoc.subtotal_amount)
+      : Math.max(
+          0,
+          Number(openedDoc.total_amount) - Number(openedDoc.tax_amount || 0)
+        )
+    : 0;
+
+  const openedTaxAmount = openedDoc ? Number(openedDoc.tax_amount || 0) : 0;
+  const openedTaxLabel = openedDoc?.tax_label || taxSettings.tax_label || "VAT";
+  const openedTaxRate = openedDoc?.tax_rate ?? 0;
+
+  const openedGrandTotal = openedDoc
+    ? Math.max(Number(openedDoc.total_amount) || 0, openedSubtotal + openedTaxAmount)
+    : 0;
+
+  const openedBalance =
+    openedDoc && openedDoc.doc_type === "invoice"
+      ? openedGrandTotal - Number(openedDoc.paid_amount)
       : null;
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
+      <style jsx global>{`
+        @media print {
+          @page {
+            size: A4 portrait;
+            margin: 12mm;
+          }
+          html,
+          body {
+            background: #ffffff !important;
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+          .a4-print-sheet {
+            width: 100% !important;
+            max-width: 100% !important;
+            min-height: 273mm !important;
+            box-shadow: none !important;
+            border: none !important;
+            border-radius: 0 !important;
+            margin: 0 !important;
+            padding: 0 !important;
+          }
+        }
+      `}</style>
+
       <div className="print:hidden">
         <h2 className="text-2xl font-bold text-slate-900">Sales & Invoices</h2>
         <p className="text-sm text-slate-500">
@@ -1503,7 +1713,13 @@ export default function SalesPage() {
                           </span>
                         </td>
                         <td className="py-3 font-semibold text-slate-800">
-                          {d.doc_no}
+                          <button
+                            type="button"
+                            onClick={() => setOpenedDoc(d)}
+                            className="font-semibold text-emerald-700 hover:underline cursor-pointer"
+                          >
+                            {d.doc_no}
+                          </button>
                         </td>
                         <td className="py-3 text-slate-600">{d.doc_date}</td>
                         <td className="py-3 font-medium text-slate-900">
@@ -1611,13 +1827,6 @@ export default function SalesPage() {
                           )}
                           <button
                             type="button"
-                            onClick={() => setPrintingDoc(d)}
-                            className="text-xs font-semibold text-slate-700 hover:text-emerald-700 hover:underline cursor-pointer"
-                          >
-                            Print / PDF
-                          </button>
-                          <button
-                            type="button"
                             disabled={isPending}
                             onClick={() => handleDeleteDoc(d)}
                             className="text-xs font-medium text-rose-600 hover:underline disabled:opacity-50 cursor-pointer"
@@ -1635,175 +1844,227 @@ export default function SalesPage() {
         </div>
       </div>
 
-      {/* Print / Save as PDF Document Modal */}
-      {printingDoc && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 overflow-y-auto print:static print:bg-white print:p-0 print:block">
-          <div className="w-full max-w-3xl rounded-2xl border border-slate-200 bg-white p-6 sm:p-8 shadow-2xl my-4 space-y-6 print:max-w-none print:rounded-none print:border-0 print:p-0 print:shadow-none print:my-0">
-            <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
-              <div>
-                <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
-                  {settings.company_name || "TradeFlow ERP"}
-                </p>
-                <h3 className="text-2xl font-bold text-slate-900 mt-1">
-                  {STAGE_META[printingDoc.doc_type].label} — {printingDoc.doc_no}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Date: {printingDoc.doc_date} • Status: {printingDoc.status}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPrintingDoc(null)}
-                className="print:hidden text-sm font-medium text-slate-400 hover:text-slate-700 cursor-pointer px-2 py-1"
-              >
-                ✕
-              </button>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm">
-              <div>
-                <p className="text-xs font-semibold uppercase text-slate-400">
-                  Customer
-                </p>
-                <p className="font-semibold text-slate-900 mt-0.5">
-                  {printingDoc.customer_name}
-                </p>
-              </div>
-              <div>
-                <p className="text-xs font-semibold uppercase text-slate-400">
-                  Linked References
-                </p>
-                <p className="text-slate-700 mt-0.5">
-                  {[
-                    printingDoc.quotation_no
-                      ? `QTN: ${printingDoc.quotation_no}`
-                      : null,
-                    printingDoc.order_no ? `PO: ${printingDoc.order_no}` : null,
-                    printingDoc.delivery_note_no
-                      ? `DN: ${printingDoc.delivery_note_no}`
-                      : null,
-                    printingDoc.invoice_no
-                      ? `INV: ${printingDoc.invoice_no}`
-                      : null,
-                    printingDoc.return_no
-                      ? `SR: ${printingDoc.return_no}`
-                      : null,
-                    printingDoc.credit_note_no
-                      ? `CN: ${printingDoc.credit_note_no}`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" • ") || "Direct Document"}
-                </p>
-              </div>
-            </div>
-
-            {printingDoc.items && printingDoc.items.length > 0 ? (
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-left text-sm">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
-                      <th className="py-2.5 px-3.5 font-semibold">Item</th>
-                      <th className="py-2.5 px-3.5 font-semibold text-right">
-                        Qty
-                      </th>
-                      <th className="py-2.5 px-3.5 font-semibold text-right">
-                        Unit Price
-                      </th>
-                      <th className="py-2.5 px-3.5 font-semibold text-right">
-                        Line Total
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {printingDoc.items.map((it, i) => (
-                      <tr key={i}>
-                        <td className="py-2.5 px-3.5 text-slate-900 font-medium">
-                          {it.sku ? `${it.sku} — ` : ""}
-                          {it.name}
-                        </td>
-                        <td className="py-2.5 px-3.5 text-right text-slate-700">
-                          {it.qty} {it.unit || ""}
-                        </td>
-                        <td className="py-2.5 px-3.5 text-right text-slate-700">
-                          {formatMoney(it.unit_price)}
-                        </td>
-                        <td className="py-2.5 px-3.5 text-right font-semibold text-slate-900">
-                          {formatMoney(it.line_total)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 text-xs text-slate-500">
-                Line items were not stored on this summary record ({printingDoc.item_count || 1}{" "}
-                item(s)); document totals and status are shown below.
-              </div>
-            )}
-
-            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pt-2">
-              <div className="text-xs text-slate-500 max-w-md">
-                {printingDoc.notes ? (
-                  <p>
-                    <strong className="text-slate-700">Notes:</strong>{" "}
-                    {printingDoc.notes}
-                  </p>
-                ) : (
-                  <p>Thank you for your business.</p>
-                )}
-              </div>
-
-              <div className="w-full sm:w-72 rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-slate-600">Total Amount</span>
-                  <span className="font-bold text-slate-900">
-                    {formatMoney(printingDoc.total_amount)}
-                  </span>
+      {/* Opened Document Modal (True Standard A4 210mm x 297mm Sheet + Logo + Tax + Print/PDF) */}
+      {openedDoc && (
+        <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 p-4 sm:p-8 print:static print:overflow-visible print:bg-white print:p-0">
+          <div className="a4-print-sheet mx-auto w-full max-w-[210mm] min-h-[297mm] rounded-xl border border-slate-200 bg-white p-8 sm:p-[18mm] shadow-2xl flex flex-col justify-between">
+            {/* Top & Middle A4 Body */}
+            <div className="space-y-7">
+              <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-6">
+                <div className="flex items-start gap-4">
+                  {companyLogo ? (
+                    <img
+                      src={companyLogo}
+                      alt={`${settings.company_name || "TradeFlow ERP"} logo`}
+                      className="h-16 w-16 rounded-xl border border-slate-200 bg-white object-contain p-1.5 shrink-0"
+                    />
+                  ) : null}
+                  <div>
+                    <p className="text-xs font-bold uppercase tracking-wider text-emerald-700">
+                      {settings.company_name || "TradeFlow ERP"}
+                    </p>
+                    <h3 className="text-2xl font-bold text-slate-900 mt-1">
+                      {STAGE_META[openedDoc.doc_type].label} — {openedDoc.doc_no}
+                    </h3>
+                    <p className="text-xs text-slate-500 mt-1">
+                      Date: {openedDoc.doc_date} • Status: {openedDoc.status}
+                    </p>
+                    {(settings.address || settings.phone || settings.email) && (
+                      <p className="text-[11px] text-slate-400 mt-1">
+                        {[settings.address, settings.phone, settings.email]
+                          .filter(Boolean)
+                          .join(" • ")}
+                      </p>
+                    )}
+                  </div>
                 </div>
-                {printingDoc.doc_type === "invoice" && (
-                  <>
-                    <div className="flex justify-between text-emerald-700">
-                      <span>Paid / Applied</span>
-                      <span className="font-semibold">
-                        {formatMoney(printingDoc.paid_amount)}
-                      </span>
-                    </div>
-                    <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-rose-600">
-                      <span>Balance Due</span>
-                      <span>{formatMoney(printingBalance || 0)}</span>
-                    </div>
-                  </>
-                )}
-                {printingDoc.doc_type === "credit_note" && (
-                  <div className="flex justify-between border-t border-slate-200 pt-2 text-xs text-slate-600">
-                    <span>
-                      Used: {formatMoney(printingDoc.credit_used || 0)}
+                <button
+                  type="button"
+                  onClick={() => setOpenedDoc(null)}
+                  className="print:hidden text-sm font-medium text-slate-400 hover:text-slate-700 cursor-pointer px-2 py-1"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 text-sm">
+                <div>
+                  <p className="text-xs font-semibold uppercase text-slate-400">
+                    Customer
+                  </p>
+                  <p className="font-semibold text-slate-900 mt-0.5">
+                    {openedDoc.customer_name}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs font-semibold uppercase text-slate-400">
+                    Linked References
+                  </p>
+                  <p className="text-slate-700 mt-0.5">
+                    {[
+                      openedDoc.quotation_no
+                        ? `QTN: ${openedDoc.quotation_no}`
+                        : null,
+                      openedDoc.order_no ? `PO: ${openedDoc.order_no}` : null,
+                      openedDoc.delivery_note_no
+                        ? `DN: ${openedDoc.delivery_note_no}`
+                        : null,
+                      openedDoc.invoice_no
+                        ? `INV: ${openedDoc.invoice_no}`
+                        : null,
+                      openedDoc.return_no
+                        ? `SR: ${openedDoc.return_no}`
+                        : null,
+                      openedDoc.credit_note_no
+                        ? `CN: ${openedDoc.credit_note_no}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" • ") || "Direct Document"}
+                  </p>
+                </div>
+              </div>
+
+              {openedDoc.items && openedDoc.items.length > 0 ? (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
+                        <th className="py-3 px-4 font-semibold">Item</th>
+                        <th className="py-3 px-4 font-semibold text-right">
+                          Qty
+                        </th>
+                        <th className="py-3 px-4 font-semibold text-right">
+                          Unit Price
+                        </th>
+                        <th className="py-3 px-4 font-semibold text-right">
+                          Line Total
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {openedDoc.items.map((it, i) => (
+                        <tr key={i}>
+                          <td className="py-3 px-4 text-slate-900 font-medium">
+                            {it.sku ? `${it.sku} — ` : ""}
+                            {it.name}
+                          </td>
+                          <td className="py-3 px-4 text-right text-slate-700">
+                            {it.qty} {it.unit || ""}
+                          </td>
+                          <td className="py-3 px-4 text-right text-slate-700">
+                            {formatMoney(it.unit_price)}
+                          </td>
+                          <td className="py-3 px-4 text-right font-semibold text-slate-900">
+                            {formatMoney(it.line_total)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-4 text-xs text-slate-500">
+                  Line items were not stored on this summary record ({openedDoc.item_count || 1}{" "}
+                  item(s)); document totals and status are shown below.
+                </div>
+              )}
+            </div>
+
+            {/* Bottom A4 Footer: Totals + Notes + Screen Actions */}
+            <div className="space-y-6 pt-8">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-6">
+                <div className="text-xs text-slate-500 max-w-md space-y-2">
+                  {openedDoc.notes ? (
+                    <p>
+                      <strong className="text-slate-700">Notes:</strong>{" "}
+                      {openedDoc.notes}
+                    </p>
+                  ) : (
+                    <p>Thank you for your business.</p>
+                  )}
+                  <p className="text-[11px] text-slate-400">
+                    Authorized Signature & Stamp: ________________________
+                  </p>
+                </div>
+
+                <div className="w-full sm:w-80 rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2 text-sm">
+                  {openedTaxAmount > 0 && (
+                    <>
+                      <div className="flex justify-between text-xs text-slate-600">
+                        <span>Subtotal</span>
+                        <span className="font-semibold text-slate-800">
+                          {formatMoney(openedSubtotal)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-xs text-slate-600">
+                        <span>
+                          {openedTaxLabel} ({openedTaxRate}%)
+                        </span>
+                        <span className="font-semibold text-slate-800">
+                          {formatMoney(openedTaxAmount)}
+                        </span>
+                      </div>
+                    </>
+                  )}
+                  <div className="flex justify-between">
+                    <span className="text-slate-600 font-medium">
+                      Total Amount
                     </span>
-                    <span className="font-semibold text-purple-700">
-                      Left: {formatMoney(printingDoc.credit_remaining || 0)}
+                    <span className="font-bold text-slate-900">
+                      {formatMoney(openedGrandTotal)}
                     </span>
                   </div>
-                )}
+                  {openedDoc.doc_type === "invoice" && (
+                    <>
+                      <div className="flex justify-between text-emerald-700">
+                        <span>Paid / Applied</span>
+                        <span className="font-semibold">
+                          {formatMoney(openedDoc.paid_amount)}
+                        </span>
+                      </div>
+                      <div className="flex justify-between border-t border-slate-200 pt-2 font-bold text-rose-600">
+                        <span>Balance Due</span>
+                        <span>{formatMoney(openedBalance || 0)}</span>
+                      </div>
+                    </>
+                  )}
+                  {openedDoc.doc_type === "credit_note" && (
+                    <div className="flex justify-between border-t border-slate-200 pt-2 text-xs text-slate-600">
+                      <span>
+                        Used: {formatMoney(openedDoc.credit_used || 0)}
+                      </span>
+                      <span className="font-semibold text-purple-700">
+                        Left: {formatMoney(openedDoc.credit_remaining || 0)}
+                      </span>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
 
-            <div className="print:hidden flex justify-end gap-3 pt-4 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => setPrintingDoc(null)}
-                className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-              >
-                Close
-              </button>
-              <button
-                type="button"
-                onClick={() => window.print()}
-                className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 transition cursor-pointer"
-              >
-                Print / Save PDF
-              </button>
+              <div className="print:hidden flex justify-end gap-3 pt-4 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setOpenedDoc(null)}
+                  className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+                >
+                  Close
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadDocJsonOrPdf(openedDoc)}
+                  className="rounded-lg border border-emerald-600 bg-white px-4 py-2 text-sm font-semibold text-emerald-700 hover:bg-emerald-50 transition cursor-pointer"
+                >
+                  Download PDF
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="rounded-lg bg-emerald-600 px-5 py-2 text-sm font-semibold text-white hover:bg-emerald-700 transition cursor-pointer"
+                >
+                  Print
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -1986,6 +2247,39 @@ export default function SalesPage() {
                   </div>
                 )}
 
+                {taxSettings.tax_mode === "optional" && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <label className="flex items-center gap-2.5 text-xs font-semibold text-slate-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={applyTax}
+                        onChange={(e) => setApplyTax(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <span>
+                        Apply {taxSettings.tax_label || "VAT"} on this{" "}
+                        {STAGE_META[docStage].shortLabel}
+                      </span>
+                    </label>
+
+                    {applyTax && (
+                      <div className="flex items-center gap-2">
+                        <label className="text-xs font-semibold text-slate-600">
+                          {taxSettings.tax_label || "VAT"} (%):
+                        </label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={taxRateInput}
+                          onChange={(e) => setTaxRateInput(e.target.value)}
+                          className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-sm focus:border-emerald-500 focus:outline-none"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="space-y-3.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-xs font-bold uppercase tracking-wide text-slate-500">
@@ -2135,6 +2429,24 @@ export default function SalesPage() {
                   </div>
 
                   <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 flex flex-col justify-center space-y-2">
+                    {effectiveTaxEnabled && (
+                      <>
+                        <div className="flex justify-between text-xs text-slate-600">
+                          <span>Subtotal:</span>
+                          <span className="font-semibold text-slate-800">
+                            {formatMoney(draftSubtotal)}
+                          </span>
+                        </div>
+                        <div className="flex justify-between text-xs text-slate-600">
+                          <span>
+                            {taxSettings.tax_label || "VAT"} ({effectiveTaxRate}%):
+                          </span>
+                          <span className="font-semibold text-slate-800">
+                            {formatMoney(draftTaxAmount)}
+                          </span>
+                        </div>
+                      </>
+                    )}
                     <div className="flex justify-between text-xs text-slate-600">
                       <span>Grand Total:</span>
                       <span className="font-bold text-slate-900 text-sm">

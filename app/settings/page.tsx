@@ -2,7 +2,9 @@
 
 import React, { useEffect, useState, useTransition } from "react";
 
-interface AppSettings {
+export type TaxMode = "with_tax" | "without_tax" | "optional";
+
+export interface AppSettings {
   id: number;
   company_name: string;
   phone: string | null;
@@ -11,6 +13,10 @@ interface AppSettings {
   currency: string;
   invoice_prefix: string;
   purchase_prefix: string;
+  logo_url?: string | null;
+  tax_mode?: TaxMode;
+  tax_label?: string;
+  default_tax_rate?: number;
 }
 
 interface TableStats {
@@ -28,6 +34,80 @@ interface DbFileInfo {
   path: string;
   sizeBytes: number;
   lastModified: string | null;
+}
+
+interface ExtraTaxSettings {
+  tax_mode: TaxMode;
+  tax_label: string;
+  default_tax_rate: number;
+}
+
+const LOGO_STORAGE_KEY = "tradeflow_company_logo_v1";
+const EXTRA_SETTINGS_STORAGE_KEY = "tradeflow_extra_settings_v1";
+
+function readStoredLogo(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(LOGO_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredLogo(dataUrl: string) {
+  if (typeof window === "undefined") return;
+  try {
+    if (dataUrl) {
+      window.localStorage.setItem(LOGO_STORAGE_KEY, dataUrl);
+    } else {
+      window.localStorage.removeItem(LOGO_STORAGE_KEY);
+    }
+  } catch (err) {
+    console.error("Failed to persist company logo:", err);
+  }
+}
+
+function readStoredExtraSettings(): ExtraTaxSettings {
+  if (typeof window === "undefined") {
+    return { tax_mode: "optional", tax_label: "VAT", default_tax_rate: 5 };
+  }
+  try {
+    const raw = window.localStorage.getItem(EXTRA_SETTINGS_STORAGE_KEY);
+    if (!raw) {
+      return { tax_mode: "optional", tax_label: "VAT", default_tax_rate: 5 };
+    }
+    const parsed = JSON.parse(raw);
+    const mode: TaxMode =
+      parsed.tax_mode === "with_tax" ||
+      parsed.tax_mode === "without_tax" ||
+      parsed.tax_mode === "optional"
+        ? parsed.tax_mode
+        : "optional";
+    const label =
+      typeof parsed.tax_label === "string" && parsed.tax_label.trim()
+        ? parsed.tax_label.trim()
+        : "VAT";
+    const rate =
+      typeof parsed.default_tax_rate === "number" &&
+      !Number.isNaN(parsed.default_tax_rate)
+        ? parsed.default_tax_rate
+        : parseFloat(parsed.default_tax_rate) || 5;
+    return { tax_mode: mode, tax_label: label, default_tax_rate: rate };
+  } catch {
+    return { tax_mode: "optional", tax_label: "VAT", default_tax_rate: 5 };
+  }
+}
+
+function writeStoredExtraSettings(extra: ExtraTaxSettings) {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      EXTRA_SETTINGS_STORAGE_KEY,
+      JSON.stringify(extra)
+    );
+  } catch (err) {
+    console.error("Failed to persist tax settings:", err);
+  }
 }
 
 async function parseJsonSafe(res: Response) {
@@ -56,6 +136,10 @@ export default function SettingsPage() {
   const [currency, setCurrency] = useState("AED");
   const [invoicePrefix, setInvoicePrefix] = useState("INV-");
   const [purchasePrefix, setPurchasePrefix] = useState("PUR-");
+  const [logoUrl, setLogoUrl] = useState("");
+  const [taxMode, setTaxMode] = useState<TaxMode>("optional");
+  const [taxLabel, setTaxLabel] = useState("VAT");
+  const [defaultTaxRate, setDefaultTaxRate] = useState("5");
 
   const [stats, setStats] = useState<TableStats>({
     products: 0,
@@ -82,6 +166,9 @@ export default function SettingsPage() {
   async function fetchSettings(silent = false) {
     if (!silent) setLoading(true);
     try {
+      const localLogo = readStoredLogo();
+      const localExtra = readStoredExtraSettings();
+
       const res = await fetch("/api/settings", { cache: "no-store" });
       const data = await parseJsonSafe(res);
       if (res.ok) {
@@ -94,12 +181,52 @@ export default function SettingsPage() {
           setCurrency(s.currency || "AED");
           setInvoicePrefix(s.invoice_prefix || "INV-");
           setPurchasePrefix(s.purchase_prefix || "PUR-");
+
+          const resolvedLogo = s.logo_url || localLogo || "";
+          setLogoUrl(resolvedLogo);
+          if (resolvedLogo) writeStoredLogo(resolvedLogo);
+
+          const resolvedMode: TaxMode =
+            s.tax_mode === "with_tax" ||
+            s.tax_mode === "without_tax" ||
+            s.tax_mode === "optional"
+              ? s.tax_mode
+              : localExtra.tax_mode;
+          const resolvedLabel =
+            typeof s.tax_label === "string" && s.tax_label.trim()
+              ? s.tax_label.trim()
+              : localExtra.tax_label;
+          const resolvedRate =
+            typeof s.default_tax_rate === "number" &&
+            !Number.isNaN(s.default_tax_rate)
+              ? s.default_tax_rate
+              : localExtra.default_tax_rate;
+
+          setTaxMode(resolvedMode);
+          setTaxLabel(resolvedLabel);
+          setDefaultTaxRate(String(resolvedRate));
+        } else {
+          setLogoUrl(localLogo);
+          setTaxMode(localExtra.tax_mode);
+          setTaxLabel(localExtra.tax_label);
+          setDefaultTaxRate(String(localExtra.default_tax_rate));
         }
         if (data.stats) setStats(data.stats);
         if (data.dbFile) setDbFile(data.dbFile);
+      } else {
+        setLogoUrl(localLogo);
+        setTaxMode(localExtra.tax_mode);
+        setTaxLabel(localExtra.tax_label);
+        setDefaultTaxRate(String(localExtra.default_tax_rate));
       }
     } catch (err) {
       console.error("Failed to load settings:", err);
+      const localLogo = readStoredLogo();
+      const localExtra = readStoredExtraSettings();
+      setLogoUrl(localLogo);
+      setTaxMode(localExtra.tax_mode);
+      setTaxLabel(localExtra.tax_label);
+      setDefaultTaxRate(String(localExtra.default_tax_rate));
     } finally {
       if (!silent) setLoading(false);
     }
@@ -109,10 +236,52 @@ export default function SettingsPage() {
     fetchSettings(false);
   }, []);
 
+  function handleLogoFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (!file.type.startsWith("image/")) {
+      setMessage("Please select a valid image file (PNG, JPG, WEBP, or SVG).");
+      return;
+    }
+
+    if (file.size > 2 * 1024 * 1024) {
+      setMessage("Logo image must be 2 MB or smaller.");
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      setLogoUrl(result);
+      writeStoredLogo(result);
+      setJustSaved(false);
+      setMessage("Company logo loaded — click Save Settings to confirm.");
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function handleRemoveLogo() {
+    setLogoUrl("");
+    writeStoredLogo("");
+    setJustSaved(false);
+    setMessage("Company logo removed — click Save Settings to confirm.");
+  }
+
   async function handleSaveSettings(e: React.FormEvent) {
     e.preventDefault();
     setMessage(null);
     setJustSaved(false);
+
+    const cleanTaxLabel = taxLabel.trim() || "VAT";
+    const parsedTaxRate = Math.max(0, parseFloat(defaultTaxRate) || 0);
+
+    writeStoredLogo(logoUrl);
+    writeStoredExtraSettings({
+      tax_mode: taxMode,
+      tax_label: cleanTaxLabel,
+      default_tax_rate: parsedTaxRate,
+    });
 
     startTransition(async () => {
       try {
@@ -127,6 +296,10 @@ export default function SettingsPage() {
             currency: currency.trim().toUpperCase(),
             invoice_prefix: invoicePrefix.trim().toUpperCase(),
             purchase_prefix: purchasePrefix.trim().toUpperCase(),
+            logo_url: logoUrl || null,
+            tax_mode: taxMode,
+            tax_label: cleanTaxLabel,
+            default_tax_rate: parsedTaxRate,
           }),
         });
 
@@ -138,7 +311,9 @@ export default function SettingsPage() {
 
         await fetchSettings(true);
         setJustSaved(true);
-        setMessage("Settings saved — currency and prefixes updated.");
+        setMessage(
+          "Settings saved — logo, currency, tax details, and prefixes updated."
+        );
       } catch (err) {
         console.error("Error saving settings:", err);
         setMessage(
@@ -160,7 +335,7 @@ export default function SettingsPage() {
           Backup & Settings
         </h2>
         <p className="text-sm text-slate-500">
-          Configure business profile details, download SQLite database backups, and manage local storage
+          Configure business profile details, company logo, tax preferences, download SQLite database backups, and manage local storage
         </p>
       </div>
 
@@ -184,7 +359,7 @@ export default function SettingsPage() {
       {/* Business & Document Settings Form */}
       <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs">
         <h3 className="text-base font-semibold text-slate-900 mb-4">
-          Business Profile & Document Prefixes
+          Business Profile, Logo & Document Prefixes
         </h3>
 
         {loading ? (
@@ -196,6 +371,54 @@ export default function SettingsPage() {
             onSubmit={handleSaveSettings}
             className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"
           >
+            {/* Company Logo Upload (Left-aligned button next to logo box) */}
+            <div className="sm:col-span-2 lg:col-span-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+              <div className="flex flex-wrap items-center gap-4">
+                {logoUrl ? (
+                  <img
+                    src={logoUrl}
+                    alt={`${companyName} logo`}
+                    className="h-16 w-16 rounded-xl border border-slate-200 bg-white object-contain p-1.5 shrink-0"
+                  />
+                ) : (
+                  <div className="flex h-16 w-16 items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-[11px] font-medium text-slate-400 shrink-0">
+                    No Logo
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <label className="rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition cursor-pointer">
+                    Upload Logo
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleLogoFileChange}
+                      className="sr-only"
+                    />
+                  </label>
+
+                  {logoUrl && (
+                    <button
+                      type="button"
+                      onClick={handleRemoveLogo}
+                      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 transition cursor-pointer"
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-wide text-slate-700">
+                  Company Logo (Invoices, Quotations & Purchase Orders)
+                </p>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Upload PNG, JPG, or WEBP up to 2 MB. Appears on your printed/viewed sales documents.
+                </p>
+              </div>
+            </div>
+
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-600 mb-1">
                 Company / Trading Name *
@@ -300,6 +523,111 @@ export default function SettingsPage() {
                 placeholder="PUR-"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
               />
+            </div>
+
+            {/* Invoice Tax Mode, Tax Name & Tax Percentage (Type Only) */}
+            <div className="sm:col-span-2 lg:col-span-3 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-4">
+              <div>
+                <h4 className="text-xs font-bold uppercase tracking-wide text-slate-700">
+                  Tax Type, Percentage & Invoice Behavior
+                </h4>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Type your tax name (such as VAT or Sales Tax) and tax percentage, then choose how invoices handle tax.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Tax Name / Label
+                  </label>
+                  <input
+                    value={taxLabel}
+                    onChange={(e) => {
+                      setTaxLabel(e.target.value);
+                      setJustSaved(false);
+                    }}
+                    placeholder="e.g. VAT or Sales Tax"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Tax Percentage (%)
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={defaultTaxRate}
+                    onChange={(e) => {
+                      setDefaultTaxRate(e.target.value);
+                      setJustSaved(false);
+                    }}
+                    placeholder="5"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-emerald-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+                {(
+                  [
+                    {
+                      value: "with_tax" as TaxMode,
+                      title: "Invoices With Tax",
+                      desc: `Apply ${taxLabel.trim() || "VAT"} (${
+                        parseFloat(defaultTaxRate) || 0
+                      }%) on invoices by default.`,
+                    },
+                    {
+                      value: "without_tax" as TaxMode,
+                      title: "Invoices Without Tax",
+                      desc: "Keep invoices tax-free (0%) by default.",
+                    },
+                    {
+                      value: "optional" as TaxMode,
+                      title: "Optional While Making Invoice",
+                      desc: `Let users toggle ${
+                        taxLabel.trim() || "VAT"
+                      } and rate when creating an invoice.`,
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const selected = taxMode === opt.value;
+                  return (
+                    <label
+                      key={opt.value}
+                      className={`flex items-start gap-2.5 rounded-lg border p-3 text-xs transition cursor-pointer ${
+                        selected
+                          ? "border-emerald-500 bg-emerald-50/60 text-slate-900"
+                          : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="tax_mode"
+                        value={opt.value}
+                        checked={selected}
+                        onChange={() => {
+                          setTaxMode(opt.value);
+                          setJustSaved(false);
+                        }}
+                        className="mt-0.5 h-4 w-4 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <div>
+                        <div className="font-semibold text-slate-900">
+                          {opt.title}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {opt.desc}
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-end gap-3 pt-3 border-t border-slate-100">
